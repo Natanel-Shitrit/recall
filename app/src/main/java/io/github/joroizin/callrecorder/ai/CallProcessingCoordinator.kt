@@ -17,21 +17,28 @@ import io.github.joroizin.callrecorder.data.AiStatus
 import io.github.joroizin.callrecorder.data.DiagLog
 import io.github.joroizin.callrecorder.data.RecordingStore
 import io.github.joroizin.callrecorder.data.SettingsStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 data class ProcessingState(
     val activeRecordingId: Long? = null,
@@ -67,76 +74,139 @@ class CallProcessingCoordinator(
 ) {
     private val appContext = context.applicationContext
     private val workManager: WorkManager by lazy { WorkManager.getInstance(appContext) }
+    private val queuePrefs by lazy {
+        appContext.getSharedPreferences(QUEUE_PREFS_NAME, Context.MODE_PRIVATE)
+    }
     private val observerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val queueLock = Any()
     private val pendingJobs = LinkedHashMap<Long, QueuedAiJob>()
+    private val runGeneration = AtomicLong(0L)
+
+    @Volatile
+    private var lastEnqueueNanos: Long = 0L
+
+    @Volatile
+    private var lastBypassNanos: Long = 0L
+
+    @Volatile
+    private var lastBypassPriorityId: Long? = null
+
+    @Volatile
+    private var lastWaitingHadPowerConstraints: Boolean = false
 
     private val _state = MutableStateFlow(ProcessingState())
     val state: StateFlow<ProcessingState> = _state
 
     init {
+        loadPersistedQueue()
         startObservingWorkAndPower()
+        startObservingPowerPolicy()
     }
 
     /** Enqueues a single recording for on-device transcription / summarization / indexing. */
     fun enqueueRecording(recordingId: Long, force: Boolean = false) {
         val cfg = settings.flow.value
         if (!cfg.hasSttModel && !cfg.hasLlmModel && !cfg.hasEmbedModel) return
+        if (_state.value.activeRecordingId == recordingId) return
+        val alreadyCovered = synchronized(queueLock) {
+            val existing = pendingJobs[recordingId]
+            existing != null &&
+                existing.mode == CallProcessingWorker.MODE_PROCESS_SINGLE &&
+                (existing.force || !force)
+        }
+        if (alreadyCovered) return
+
         store.setAiStatus(recordingId, AiStatus.QUEUED)
         recordPendingJobs(listOf(recordingId), CallProcessingWorker.MODE_PROCESS_SINGLE, force)
-        submitWork(
-            ids = listOf(recordingId),
-            mode = CallProcessingWorker.MODE_PROCESS_SINGLE,
-            force = force,
+        submitBatches(
+            batches = listOf(QueuedAiJobBatch(CallProcessingWorker.MODE_PROCESS_SINGLE, force, listOf(recordingId))),
+            constraints = currentPowerConstraints(cfg.processOnlyWhileCharging),
             policy = ExistingWorkPolicy.APPEND_OR_REPLACE,
         )
     }
 
-    /** Enqueues all unprocessed calls (plus already-transcribed calls missing embeddings when configured). */
-    fun enqueueAllUnprocessed() {
+    /** Enqueues a batch of recordings (e.g. newly synced calls) in one SQLite transaction & work chain. */
+    fun enqueueRecordings(recordingIds: List<Long>, force: Boolean = false): Int {
+        if (recordingIds.isEmpty()) return 0
+        val cfg = settings.flow.value
+        if (!cfg.hasSttModel && !cfg.hasLlmModel && !cfg.hasEmbedModel) return 0
+        val activeId = _state.value.activeRecordingId
+        val filtered = synchronized(queueLock) {
+            recordingIds.distinct().filter { id ->
+                if (id == activeId) return@filter false
+                val existing = pendingJobs[id]
+                existing == null ||
+                    existing.mode != CallProcessingWorker.MODE_PROCESS_SINGLE ||
+                    (!existing.force && force)
+            }
+        }
+        if (filtered.isEmpty()) return 0
+
+        store.setAiStatusBatch(filtered, AiStatus.QUEUED)
+        recordPendingJobs(filtered, CallProcessingWorker.MODE_PROCESS_SINGLE, force)
+        val batches = AiPowerConstraint.batchJobsForImmediateRun(
+            jobs = filtered.map { QueuedAiJob(it, CallProcessingWorker.MODE_PROCESS_SINGLE, force) },
+        )
+        submitBatches(
+            batches = batches,
+            constraints = currentPowerConstraints(cfg.processOnlyWhileCharging),
+            policy = ExistingWorkPolicy.APPEND_OR_REPLACE,
+        )
+        return filtered.size
+    }
+
+    /**
+     * Enqueues all unprocessed calls (plus already-transcribed calls missing embeddings when configured).
+     * Returns the number of recordings added to the queue.
+     */
+    fun enqueueAllUnprocessed(): Int {
         val cfg = settings.flow.value
         val recordings = store.recordings.value
         val toProcess = if (cfg.hasSttModel) {
             recordings
-                .filter { it.aiStatus == AiStatus.NONE || it.aiStatus == AiStatus.ERROR || it.transcript.isNullOrBlank() }
+                .filter { it.aiStatus == AiStatus.NONE || it.aiStatus == AiStatus.ERROR }
                 .map { it.id }
         } else if (cfg.hasLlmModel) {
             recordings
-                .filter { !it.transcript.isNullOrBlank() && it.summary.isNullOrBlank() }
+                .filter {
+                    it.aiStatus !in IN_PROGRESS_STATUSES &&
+                        !it.transcript.isNullOrBlank() &&
+                        it.summary.isNullOrBlank()
+                }
                 .map { it.id }
         } else {
             emptyList()
         }
 
-        if (toProcess.isNotEmpty()) {
-            for (id in toProcess) store.setAiStatus(id, AiStatus.QUEUED)
-            recordPendingJobs(toProcess, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false)
-            submitWork(
-                ids = toProcess,
-                mode = CallProcessingWorker.MODE_PROCESS_SINGLE,
-                force = false,
-                policy = ExistingWorkPolicy.APPEND_OR_REPLACE,
-            )
-        }
-
-        if (cfg.hasEmbedModel) {
-            reindexMissingEmbeddings()
-        }
+        val queuedMain = enqueueRecordings(toProcess, force = false)
+        val queuedEmbed = if (cfg.hasEmbedModel) reindexMissingEmbeddings() else 0
+        return queuedMain + queuedEmbed
     }
 
-    /** Re-indexes already-transcribed calls whose chunks lack vector embeddings (e.g. after importing an embed model). */
-    fun reindexMissingEmbeddings() {
-        if (!settings.flow.value.hasEmbedModel) return
-        val ids = store.findRecordingIdsMissingEmbeddings()
-        if (ids.isEmpty()) return
+    /**
+     * Re-indexes already-transcribed calls whose chunks lack vector embeddings.
+     * Returns the number of recordings added to the re-index queue.
+     */
+    fun reindexMissingEmbeddings(): Int {
+        val cfg = settings.flow.value
+        if (!cfg.hasEmbedModel) return 0
+        val activeId = _state.value.activeRecordingId
+        val ids = store.findRecordingIdsMissingEmbeddings().filter { id ->
+            id != activeId && synchronized(queueLock) { id !in pendingJobs }
+        }
+        if (ids.isEmpty()) return 0
+
         recordPendingJobs(ids, CallProcessingWorker.MODE_REINDEX_EMBEDDINGS, force = false)
-        submitWork(
-            ids = ids,
-            mode = CallProcessingWorker.MODE_REINDEX_EMBEDDINGS,
-            force = false,
+        val batches = AiPowerConstraint.batchJobsForImmediateRun(
+            jobs = ids.map { QueuedAiJob(it, CallProcessingWorker.MODE_REINDEX_EMBEDDINGS, force = false) },
+        )
+        submitBatches(
+            batches = batches,
+            constraints = currentPowerConstraints(cfg.processOnlyWhileCharging),
             policy = ExistingWorkPolicy.APPEND_OR_REPLACE,
         )
+        return ids.size
     }
 
     /**
@@ -145,19 +215,38 @@ class CallProcessingCoordinator(
      * first in the queue.
      */
     fun processPendingNow(priorityRecordingId: Long? = null) {
+        if (_state.value.activeRecordingId != null) return
+        val nowNanos = System.nanoTime()
+        synchronized(queueLock) {
+            if (
+                lastBypassNanos != 0L &&
+                (nowNanos - lastBypassNanos) < BYPASS_DEBOUNCE_NANOS &&
+                lastBypassPriorityId == priorityRecordingId
+            ) {
+                return
+            }
+        }
+
+        val existingIds = store.recordings.value.mapTo(HashSet()) { it.id }
         val queuedFromStore = store.recordings.value
             .filter { it.aiStatus == AiStatus.QUEUED }
             .map { QueuedAiJob(it.id, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false) }
 
         val combinedJobs = synchronized(queueLock) {
             val all = ArrayList<QueuedAiJob>(pendingJobs.size + queuedFromStore.size + 1)
-            all.addAll(pendingJobs.values)
+            for (job in pendingJobs.values) {
+                if (job.recordingId in existingIds) all.add(job)
+            }
             for (fallback in queuedFromStore) {
                 if (fallback.recordingId !in pendingJobs) {
                     all.add(fallback)
                 }
             }
-            if (priorityRecordingId != null && all.none { it.recordingId == priorityRecordingId }) {
+            if (
+                priorityRecordingId != null &&
+                priorityRecordingId in existingIds &&
+                all.none { it.recordingId == priorityRecordingId }
+            ) {
                 all.add(QueuedAiJob(priorityRecordingId, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false))
             }
             all
@@ -184,59 +273,110 @@ class CallProcessingCoordinator(
                     pendingJobs[id] = QueuedAiJob(id, batch.mode, batch.force)
                 }
             }
+            persistPendingJobsLocked()
+            lastEnqueueNanos = nowNanos
+            lastBypassNanos = nowNanos
+            lastBypassPriorityId = priorityRecordingId
+            lastWaitingHadPowerConstraints = false
         }
 
-        val requests = batches.map { batch ->
-            buildWorkRequest(
-                ids = batch.recordingIds,
-                mode = batch.mode,
-                force = batch.force,
-                constraints = Constraints.NONE,
-            )
-        }
-
-        var continuation = workManager.beginUniqueWork(
-            CallProcessingWorker.UNIQUE_WORK_NAME,
-            ExistingWorkPolicy.REPLACE,
-            requests.first(),
-        )
-        for (idx in 1 until requests.size) {
-            continuation = continuation.then(requests[idx])
-        }
-        continuation.enqueue()
+        enqueueWorkBatches(batches, Constraints.NONE, ExistingWorkPolicy.REPLACE)
 
         DiagLog.log("ai: power constraint bypassed by user (jobs=$totalIds)")
-        val cur = _state.value
-        _state.value = cur.copy(
-            pendingCount = totalIds,
-            waitingReason = null,
-            batteryPercent = null,
-            detailLabel = if (cur.activeRecordingId == null) "Starting on-device AI…" else cur.detailLabel,
-        )
+        _state.update { cur ->
+            cur.copy(
+                pendingCount = totalIds,
+                waitingReason = null,
+                batteryPercent = null,
+                detailLabel = if (cur.activeRecordingId == null) STARTING_LABEL else cur.detailLabel,
+            )
+        }
+    }
+
+    /** Removes deleted recording IDs from the pending queue and cancels ghost work if none remain. */
+    fun onRecordingsDeleted(deletedIds: Collection<Long>) {
+        if (deletedIds.isEmpty()) return
+        val deletedSet = deletedIds.toHashSet()
+        val remainingJobs = synchronized(queueLock) {
+            var removedAny = false
+            for (id in deletedSet) {
+                if (pendingJobs.remove(id) != null) removedAny = true
+            }
+            if (!removedAny) return
+            persistPendingJobsLocked()
+            pendingJobs.values.toList()
+        }
+
+        val curActive = _state.value.activeRecordingId
+        if (remainingJobs.isEmpty() && curActive == null) {
+            workManager.cancelUniqueWork(CallProcessingWorker.UNIQUE_WORK_NAME)
+            lastWaitingHadPowerConstraints = false
+            _state.update { cur ->
+                if (cur.activeRecordingId != null) {
+                    cur.copy(pendingCount = 0)
+                } else {
+                    cur.copy(
+                        pendingCount = 0,
+                        waitingReason = null,
+                        batteryPercent = null,
+                        detailLabel = null,
+                    )
+                }
+            }
+        } else {
+            _state.update { cur -> cur.copy(pendingCount = remainingJobs.size) }
+            if (curActive == null && remainingJobs.isNotEmpty() && lastWaitingHadPowerConstraints) {
+                val cfg = settings.flow.value
+                val batches = AiPowerConstraint.batchJobsForImmediateRun(remainingJobs)
+                submitBatches(
+                    batches = batches,
+                    constraints = currentPowerConstraints(cfg.processOnlyWhileCharging),
+                    policy = ExistingWorkPolicy.REPLACE,
+                )
+            }
+        }
+    }
+
+    /** Prunes any pending queue entries whose recordings no longer exist in [RecordingStore]. */
+    fun pruneDeletedRecordings() {
+        val existingIds = store.recordings.value.mapTo(HashSet()) { it.id }
+        val staleIds = synchronized(queueLock) {
+            pendingJobs.keys.filter { it !in existingIds }
+        }
+        if (staleIds.isNotEmpty()) {
+            onRecordingsDeleted(staleIds)
+        }
     }
 
     /** Cancels any pending or running background AI work and resets queued states cleanly. */
     fun cancelAll() {
-        synchronized(queueLock) { pendingJobs.clear() }
-        workManager.cancelUniqueWork(CallProcessingWorker.UNIQUE_WORK_NAME)
-        for (rec in store.recordings.value) {
-            if (rec.aiStatus in setOf(AiStatus.QUEUED, AiStatus.TRANSCRIBING, AiStatus.SUMMARIZING, AiStatus.INDEXING)) {
-                val fallback = if (rec.hasAiNotes) AiStatus.DONE else AiStatus.NONE
-                store.setAiStatus(rec.id, fallback)
-            }
+        runGeneration.incrementAndGet()
+        synchronized(queueLock) {
+            pendingJobs.clear()
+            persistPendingJobsLocked()
+            lastBypassNanos = 0L
+            lastBypassPriorityId = null
+            lastWaitingHadPowerConstraints = false
         }
+        workManager.cancelUniqueWork(CallProcessingWorker.UNIQUE_WORK_NAME)
+        store.resetStatusesToFallback(IN_PROGRESS_STATUSES)
         _state.value = ProcessingState()
     }
 
     /** Runs the full local pipeline for one recording (invoked sequentially from [CallProcessingWorker]). */
     suspend fun processRecordingNow(recordingId: Long, force: Boolean = false) = withContext(Dispatchers.IO) {
+        val gen = runGeneration.get()
         val rec = store.getById(recordingId) ?: run {
             removePendingJob(recordingId)
             return@withContext
         }
         val cfg = settings.flow.value
+        var shouldRemovePending = true
 
         try {
+            currentCoroutineContext().ensureActive()
+            if (isCancelledRun(gen)) return@withContext
+
             if (force) {
                 store.clearAiNotes(recordingId)
             }
@@ -257,11 +397,14 @@ class CallProcessingCoordinator(
                 val sttDescriptor = modelManager.resolveSttDescriptor(cfg.sttModelPath)
                     ?: error("No valid Speech-to-Text model configured.")
                 val diarizationDescriptor = modelManager.resolveDiarizationDescriptor(cfg.diarizationModelPath)
-                updateActive(recordingId, AiStatus.TRANSCRIBING, detail = "Decoding audio…", progress = 0.03f)
+                updateActive(recordingId, AiStatus.TRANSCRIBING, gen = gen, detail = "Decoding audio…", progress = 0.03f)
                 val tempWav = File(appContext.cacheDir, "ai_wav_$recordingId.wav")
                 try {
                     DiagLog.log("ai: decode start (id=$recordingId)")
                     AudioWavDecoder.decodeTo16kMonoWav(appContext, rec.contentUri, tempWav)
+                    currentCoroutineContext().ensureActive()
+                    if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
+
                     val out = transcriptionEngine.transcribe(
                         wavFile = tempWav,
                         model = sttDescriptor,
@@ -270,10 +413,15 @@ class CallProcessingCoordinator(
                         diarization = diarizationDescriptor,
                         diarizationSpeakers = cfg.diarizationSpeakers,
                         onProgress = { detail, stageFraction ->
-                            val overall = stageFraction?.let { (0.04f + it.coerceIn(0f, 1f) * (sttWeight - 0.04f)) }
-                            updateProgress(recordingId, AiStatus.TRANSCRIBING, detail = detail, progress = overall)
+                            if (!isCancelledRun(gen)) {
+                                val overall = stageFraction?.let { (0.04f + it.coerceIn(0f, 1f) * (sttWeight - 0.04f)) }
+                                updateProgress(recordingId, AiStatus.TRANSCRIBING, gen = gen, detail = detail, progress = overall)
+                            }
                         },
                     )
+                    currentCoroutineContext().ensureActive()
+                    if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
+
                     transcript = out.fullText
                     segments = out.segments
                     store.saveTranscript(recordingId, transcript, segments, out.language)
@@ -282,6 +430,9 @@ class CallProcessingCoordinator(
                     tempWav.delete()
                 }
             }
+
+            currentCoroutineContext().ensureActive()
+            if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
 
             if (transcript.isBlank()) {
                 store.markAiDone(recordingId)
@@ -294,6 +445,7 @@ class CallProcessingCoordinator(
                 updateActive(
                     recordingId,
                     AiStatus.SUMMARIZING,
+                    gen = gen,
                     detail = "Summarizing call & key points…",
                     progress = (sttWeight + 0.05f).coerceAtMost(0.88f),
                 )
@@ -311,11 +463,17 @@ class CallProcessingCoordinator(
                     modelPath = llmPath,
                     backendPreference = cfg.llmBackend,
                 )
+                currentCoroutineContext().ensureActive()
+                if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
+
                 if (summary.summary.isNotBlank() || summary.keyPoints.isNotEmpty()) {
                     store.saveSummary(recordingId, summary.summary, summary.keyPoints)
                 }
                 DiagLog.log("ai: summarize done (id=$recordingId, points=${summary.keyPoints.size})")
             }
+
+            currentCoroutineContext().ensureActive()
+            if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
 
             // Stage 3: Chunking + optional semantic embeddings (92% -> 100%)
             val baseChunks = TranscriptChunker.chunk(
@@ -326,6 +484,7 @@ class CallProcessingCoordinator(
             updateActive(
                 recordingId,
                 AiStatus.INDEXING,
+                gen = gen,
                 detail = if (hasEmbed) "Indexing ${baseChunks.size} chunks for Smart Search…" else "Saving search index…",
                 progress = 0.93f,
             )
@@ -341,22 +500,38 @@ class CallProcessingCoordinator(
             } else {
                 baseChunks
             }
+            currentCoroutineContext().ensureActive()
+            if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
+
             store.replaceChunks(recordingId, finalChunks)
             store.markAiDone(recordingId)
-            updateProgress(recordingId, AiStatus.DONE, detail = "Done", progress = 1f)
             DiagLog.log("ai: done (id=$recordingId, chunks=${finalChunks.size})")
+        } catch (e: CancellationException) {
+            if (!isCancelledRun(gen)) {
+                // WorkManager stopped the worker (e.g. power constraint or OS preemption): keep it queued for retry.
+                shouldRemovePending = false
+                if (store.getById(recordingId) != null) {
+                    store.setAiStatus(recordingId, AiStatus.QUEUED)
+                }
+            }
+            throw e
         } catch (t: Throwable) {
-            val msg = t.message?.take(240) ?: t.javaClass.simpleName
-            DiagLog.log("ai: error (id=$recordingId, type=${t.javaClass.simpleName})")
-            store.setAiStatus(recordingId, AiStatus.ERROR, msg)
-            _state.value = _state.value.copy(lastError = msg)
+            if (!isCancelledRun(gen) && store.getById(recordingId) != null) {
+                val msg = t.message?.take(240) ?: t.javaClass.simpleName
+                DiagLog.log("ai: error (id=$recordingId, type=${t.javaClass.simpleName})")
+                store.setAiStatus(recordingId, AiStatus.ERROR, msg)
+                _state.update { it.copy(lastError = msg) }
+            }
         } finally {
-            removePendingJob(recordingId)
+            if (shouldRemovePending) {
+                removePendingJob(recordingId)
+            }
         }
     }
 
     /** Generates embeddings for an already-transcribed recording without re-running STT or LLM. */
     suspend fun reindexRecordingEmbeddings(recordingId: Long) = withContext(Dispatchers.IO) {
+        val gen = runGeneration.get()
         val rec = store.getById(recordingId) ?: run {
             removePendingJob(recordingId)
             return@withContext
@@ -369,44 +544,65 @@ class CallProcessingCoordinator(
             removePendingJob(recordingId)
             return@withContext
         }
+        var shouldRemovePending = true
 
         try {
-            updateActive(recordingId, AiStatus.INDEXING, detail = "Indexing embeddings for Smart Search…", progress = 0.25f)
+            currentCoroutineContext().ensureActive()
+            if (isCancelledRun(gen)) return@withContext
+
+            updateActive(recordingId, AiStatus.INDEXING, gen = gen, detail = "Indexing embeddings for Smart Search…", progress = 0.25f)
             val existing = store.loadChunksForRecording(recordingId)
             val baseChunks = existing.ifEmpty {
                 TranscriptChunker.chunk(recordingId, rec.segments, fallbackTranscript = transcript)
             }
             if (baseChunks.isEmpty()) return@withContext
-            updateProgress(recordingId, AiStatus.INDEXING, detail = "Embedding ${baseChunks.size} chunks…", progress = 0.55f)
+            updateProgress(recordingId, AiStatus.INDEXING, gen = gen, detail = "Embedding ${baseChunks.size} chunks…", progress = 0.55f)
             val vectors = embeddingEngine.embedTexts(
                 texts = baseChunks.map { ModelFormatDetector.formatEmbedDocument(embedPath, it.text) },
                 embedModelPath = embedPath,
             )
+            currentCoroutineContext().ensureActive()
+            if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
+
             val embedded = baseChunks.mapIndexed { idx, chunk ->
                 chunk.copy(embedding = vectors.getOrNull(idx)?.takeIf { it.isNotEmpty() })
             }
             store.replaceChunks(recordingId, embedded)
             store.markAiDone(recordingId)
             DiagLog.log("ai: reindex embed done (id=$recordingId, chunks=${embedded.size})")
+        } catch (e: CancellationException) {
+            if (!isCancelledRun(gen)) {
+                shouldRemovePending = false
+                if (store.getById(recordingId) != null) {
+                    store.setAiStatus(recordingId, AiStatus.DONE)
+                }
+            }
+            throw e
         } catch (t: Throwable) {
-            DiagLog.log("ai: reindex embed error (id=$recordingId, type=${t.javaClass.simpleName})")
-            store.setAiStatus(recordingId, AiStatus.DONE)
+            if (!isCancelledRun(gen) && store.getById(recordingId) != null) {
+                DiagLog.log("ai: reindex embed error (id=$recordingId, type=${t.javaClass.simpleName})")
+                store.setAiStatus(recordingId, AiStatus.DONE)
+            }
         } finally {
-            removePendingJob(recordingId)
+            if (shouldRemovePending) {
+                removePendingJob(recordingId)
+            }
         }
     }
 
     internal suspend fun onWorkerFinished(wasStopped: Boolean = false) {
         releaseCachedModels()
         val remaining = synchronized(queueLock) { pendingJobs.size }
-        val cur = _state.value
-        _state.value = cur.copy(
-            activeRecordingId = null,
-            activeStage = AiStatus.NONE,
-            detailLabel = if (remaining > 0 && cur.waitingReason == null) cur.detailLabel else null,
-            progress = null,
-            pendingCount = if (wasStopped) maxOf(cur.pendingCount, remaining) else remaining,
-        )
+        _state.update { cur ->
+            val keepStartingLabel = remaining > 0 && cur.waitingReason == null && cur.detailLabel == STARTING_LABEL
+            cur.copy(
+                activeRecordingId = null,
+                activeStage = AiStatus.NONE,
+                detailLabel = if (keepStartingLabel) cur.detailLabel else null,
+                progress = null,
+                pendingCount = if (wasStopped) maxOf(cur.pendingCount, remaining) else remaining,
+            )
+        }
     }
 
     /** Hybrid on-device Smart Search (lexical + optional semantic vector + optional LLM keyword expansion). */
@@ -450,36 +646,81 @@ class CallProcessingCoordinator(
             )
         }
 
+    private fun isCancelledRun(gen: Long): Boolean = runGeneration.get() != gen
+
     private fun updateActive(
         recordingId: Long,
         stage: AiStatus,
+        gen: Long,
         detail: String? = null,
         progress: Float? = null,
     ) {
-        store.setAiStatus(recordingId, stage)
-        _state.value = _state.value.copy(
-            activeRecordingId = recordingId,
-            activeStage = stage,
-            detailLabel = detail,
-            progress = progress,
-            waitingReason = null,
-            batteryPercent = null,
-            lastError = null,
-        )
+        if (isCancelledRun(gen)) return
+        // Set activeRecordingId BEFORE writing SQLite so WorkInfo observer never mistakes it for an orphan.
+        _state.update { cur ->
+            if (isCancelledRun(gen)) {
+                cur
+            } else {
+                cur.copy(
+                    activeRecordingId = recordingId,
+                    activeStage = stage,
+                    detailLabel = detail,
+                    progress = progress,
+                    waitingReason = null,
+                    batteryPercent = null,
+                    lastError = null,
+                )
+            }
+        }
+        if (!isCancelledRun(gen)) {
+            store.setAiStatus(recordingId, stage)
+        }
     }
 
     private fun updateProgress(
         recordingId: Long,
         stage: AiStatus,
+        gen: Long,
         detail: String?,
         progress: Float?,
     ) {
-        _state.value = _state.value.copy(
-            activeRecordingId = recordingId,
-            activeStage = stage,
-            detailLabel = detail,
-            progress = progress,
-        )
+        if (isCancelledRun(gen)) return
+        _state.update { cur ->
+            if (isCancelledRun(gen)) {
+                cur
+            } else {
+                cur.copy(
+                    activeRecordingId = recordingId,
+                    activeStage = stage,
+                    detailLabel = detail,
+                    progress = progress,
+                )
+            }
+        }
+    }
+
+    private fun loadPersistedQueue() {
+        runCatching {
+            val raw = queuePrefs.getString(KEY_PENDING_JOBS, null)
+            val restored = QueuedAiJobCodec.decode(raw)
+            if (restored.isNotEmpty()) {
+                synchronized(queueLock) {
+                    for (job in restored) {
+                        pendingJobs[job.recordingId] = job
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistPendingJobsLocked() {
+        runCatching {
+            if (pendingJobs.isEmpty()) {
+                queuePrefs.edit().remove(KEY_PENDING_JOBS).apply()
+            } else {
+                queuePrefs.edit().putString(KEY_PENDING_JOBS, QueuedAiJobCodec.encode(pendingJobs.values)).apply()
+            }
+        }
     }
 
     private fun recordPendingJobs(ids: List<Long>, mode: String, force: Boolean) {
@@ -500,53 +741,81 @@ class CallProcessingCoordinator(
                     force = (existing?.force == true) || force,
                 )
             }
+            persistPendingJobsLocked()
         }
     }
 
     private fun removePendingJob(recordingId: Long) {
         val remaining = synchronized(queueLock) {
-            pendingJobs.remove(recordingId)
+            if (pendingJobs.remove(recordingId) != null) {
+                persistPendingJobsLocked()
+            }
             pendingJobs.size
         }
-        val cur = _state.value
-        if (cur.pendingCount != remaining) {
-            _state.value = cur.copy(pendingCount = remaining)
+        _state.update { cur ->
+            if (cur.pendingCount != remaining) cur.copy(pendingCount = remaining) else cur
         }
     }
 
-    private fun submitWork(
-        ids: List<Long>,
-        mode: String,
-        force: Boolean,
+    private fun currentPowerConstraints(requireCharging: Boolean): Constraints =
+        Constraints.Builder()
+            .setRequiresBatteryNotLow(true)
+            .setRequiresCharging(requireCharging)
+            .build()
+
+    private fun submitBatches(
+        batches: List<QueuedAiJobBatch>,
+        constraints: Constraints,
         policy: ExistingWorkPolicy,
     ) {
-        val cfg = settings.flow.value
-        val constraints = Constraints.Builder()
-            .setRequiresBatteryNotLow(true)
-            .setRequiresCharging(cfg.processOnlyWhileCharging)
-            .build()
-        val request = buildWorkRequest(
-            ids = ids,
-            mode = mode,
-            force = force,
-            constraints = constraints,
-        )
-        val pendingTotal = synchronized(queueLock) { pendingJobs.size }.coerceAtLeast(ids.size)
-        val cur = _state.value
-        val battery = if (cur.activeRecordingId == null) readBatteryStatus() else null
+        if (batches.isEmpty()) return
+        val totalBatchIds = batches.sumOf { it.recordingIds.size }
+        val pendingTotal = synchronized(queueLock) {
+            lastEnqueueNanos = System.nanoTime()
+            lastWaitingHadPowerConstraints = constraints.requiresBatteryNotLow() || constraints.requiresCharging()
+            pendingJobs.size
+        }.coerceAtLeast(totalBatchIds)
+
+        val battery = if (_state.value.activeRecordingId == null) readBatteryStatus() else null
         val waitReason = battery?.let {
             AiPowerConstraint.evaluateWaitReason(
-                requiresBatteryNotLow = true,
-                requiresCharging = cfg.processOnlyWhileCharging,
+                requiresBatteryNotLow = constraints.requiresBatteryNotLow(),
+                requiresCharging = constraints.requiresCharging(),
                 battery = it,
             )
         }
-        _state.value = cur.copy(
-            pendingCount = pendingTotal,
-            waitingReason = if (cur.activeRecordingId == null) waitReason else null,
-            batteryPercent = if (cur.activeRecordingId == null && waitReason != null) battery.batteryPercent else null,
+        _state.update { cur ->
+            cur.copy(
+                pendingCount = pendingTotal,
+                waitingReason = if (cur.activeRecordingId == null) waitReason else null,
+                batteryPercent = if (cur.activeRecordingId == null && waitReason != null) battery.batteryPercent else null,
+            )
+        }
+        enqueueWorkBatches(batches, constraints, policy)
+    }
+
+    private fun enqueueWorkBatches(
+        batches: List<QueuedAiJobBatch>,
+        constraints: Constraints,
+        policy: ExistingWorkPolicy,
+    ) {
+        val requests = batches.map { batch ->
+            buildWorkRequest(
+                ids = batch.recordingIds,
+                mode = batch.mode,
+                force = batch.force,
+                constraints = constraints,
+            )
+        }
+        var continuation = workManager.beginUniqueWork(
+            CallProcessingWorker.UNIQUE_WORK_NAME,
+            policy,
+            requests.first(),
         )
-        workManager.enqueueUniqueWork(CallProcessingWorker.UNIQUE_WORK_NAME, policy, request)
+        for (idx in 1 until requests.size) {
+            continuation = continuation.then(requests[idx])
+        }
+        continuation.enqueue()
     }
 
     private fun buildWorkRequest(
@@ -564,6 +833,49 @@ class CallProcessingCoordinator(
             )
         )
         .build()
+
+    private fun startObservingPowerPolicy() {
+        observerScope.launch {
+            runCatching {
+                settings.flow
+                    .map { it.processOnlyWhileCharging }
+                    .distinctUntilChanged()
+                    .drop(1)
+                    .collect { requireCharging ->
+                        reapplyPowerConstraintsIfWaiting(requireCharging)
+                    }
+            }
+        }
+    }
+
+    private fun reapplyPowerConstraintsIfWaiting(requireCharging: Boolean) {
+        if (_state.value.activeRecordingId != null) return
+        if (!lastWaitingHadPowerConstraints) return
+
+        val existingIds = store.recordings.value.mapTo(HashSet()) { it.id }
+        val queuedFromStore = store.recordings.value
+            .filter { it.aiStatus == AiStatus.QUEUED }
+            .map { QueuedAiJob(it.id, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false) }
+        val jobs = synchronized(queueLock) {
+            val all = ArrayList<QueuedAiJob>(pendingJobs.size + queuedFromStore.size)
+            for (job in pendingJobs.values) {
+                if (job.recordingId in existingIds) all.add(job)
+            }
+            for (fallback in queuedFromStore) {
+                if (fallback.recordingId !in pendingJobs) all.add(fallback)
+            }
+            all
+        }
+        if (jobs.isEmpty()) return
+
+        val batches = AiPowerConstraint.batchJobsForImmediateRun(jobs)
+        DiagLog.log("ai: power policy updated while waiting (chargingOnly=$requireCharging, jobs=${jobs.size})")
+        submitBatches(
+            batches = batches,
+            constraints = currentPowerConstraints(requireCharging),
+            policy = ExistingWorkPolicy.REPLACE,
+        )
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun startObservingWorkAndPower() {
@@ -594,14 +906,45 @@ class CallProcessingCoordinator(
                         }
 
                         if (hasRunning) {
-                            val cur = _state.value
-                            if (cur.waitingReason != null || cur.batteryPercent != null) {
-                                _state.value = cur.copy(waitingReason = null, batteryPercent = null)
+                            lastWaitingHadPowerConstraints = false
+                            val trackedPending = synchronized(queueLock) { pendingJobs.size }
+                            val queuedInStore = store.recordings.value.count { it.aiStatus == AiStatus.QUEUED }
+                            val effectivePending = maxOf(trackedPending, queuedInStore)
+                            _state.update { cur ->
+                                val nextPending = maxOf(cur.pendingCount, effectivePending)
+                                if (cur.waitingReason != null || cur.batteryPercent != null || cur.pendingCount != nextPending) {
+                                    cur.copy(
+                                        pendingCount = nextPending,
+                                        waitingReason = null,
+                                        batteryPercent = null,
+                                    )
+                                } else {
+                                    cur
+                                }
                             }
                         } else if (enqueuedInfos.isNotEmpty()) {
+                            val persistedIds = synchronized(queueLock) { pendingJobs.keys.toHashSet() }
+                            val orphaned = AiPowerConstraint.orphanedStatusesToReset(
+                                hasRunningWork = false,
+                                hasEnqueuedWork = true,
+                                hasActiveLocalRecording = _state.value.activeRecordingId != null,
+                                withinRecentEnqueueGraceWindow = false,
+                            )
+                            if (orphaned.isNotEmpty()) {
+                                val reconciled = store.resetStatusesToFallback(
+                                    statuses = orphaned,
+                                    overrideToQueuedIds = persistedIds,
+                                )
+                                if (reconciled > 0) {
+                                    DiagLog.log("ai: reconciled $reconciled interrupted status(es)")
+                                }
+                            }
+
                             val nextInfo = enqueuedInfos.firstOrNull { it.state == WorkInfo.State.ENQUEUED }
                                 ?: enqueuedInfos.first()
                             val constraints = nextInfo.constraints
+                            lastWaitingHadPowerConstraints =
+                                constraints.requiresBatteryNotLow() || constraints.requiresCharging()
                             val snap = battery ?: readBatteryStatus()
                             val reason = snap?.let {
                                 AiPowerConstraint.evaluateWaitReason(
@@ -613,23 +956,62 @@ class CallProcessingCoordinator(
                             val queuedInStore = store.recordings.value.count { it.aiStatus == AiStatus.QUEUED }
                             val trackedPending = synchronized(queueLock) { pendingJobs.size }
                             val effectivePending = maxOf(trackedPending, queuedInStore, enqueuedInfos.size)
-                            val cur = _state.value
-                            _state.value = cur.copy(
-                                pendingCount = effectivePending,
-                                waitingReason = if (cur.activeRecordingId == null) reason else null,
-                                batteryPercent = if (cur.activeRecordingId == null && reason != null) snap.batteryPercent else null,
-                            )
-                        } else if (sawActiveWork) {
-                            sawActiveWork = false
-                            val cur = _state.value
-                            if (cur.activeRecordingId == null) {
-                                synchronized(queueLock) { pendingJobs.clear() }
-                                _state.value = cur.copy(
-                                    pendingCount = 0,
-                                    waitingReason = null,
-                                    batteryPercent = null,
-                                    detailLabel = null,
+                            _state.update { cur ->
+                                cur.copy(
+                                    pendingCount = effectivePending,
+                                    waitingReason = if (cur.activeRecordingId == null) reason else null,
+                                    batteryPercent = if (cur.activeRecordingId == null && reason != null) snap.batteryPercent else null,
                                 )
+                            }
+                        } else {
+                            lastWaitingHadPowerConstraints = false
+                            val withinGrace = synchronized(queueLock) {
+                                pendingJobs.isNotEmpty() &&
+                                    (System.nanoTime() - lastEnqueueNanos) < ENQUEUE_GRACE_WINDOW_NANOS
+                            }
+                            val toReset = AiPowerConstraint.orphanedStatusesToReset(
+                                hasRunningWork = false,
+                                hasEnqueuedWork = false,
+                                hasActiveLocalRecording = _state.value.activeRecordingId != null,
+                                withinRecentEnqueueGraceWindow = withinGrace,
+                            )
+                            if (toReset.isNotEmpty()) {
+                                val reconciled = store.resetStatusesToFallback(toReset)
+                                if (reconciled > 0) {
+                                    DiagLog.log("ai: reconciled $reconciled orphaned status(es)")
+                                }
+                            }
+                            if (sawActiveWork || (!withinGrace && _state.value.activeRecordingId == null)) {
+                                sawActiveWork = false
+                                if (_state.value.activeRecordingId == null && !withinGrace) {
+                                    synchronized(queueLock) {
+                                        if (pendingJobs.isNotEmpty()) {
+                                            pendingJobs.clear()
+                                            persistPendingJobsLocked()
+                                        }
+                                        lastBypassNanos = 0L
+                                        lastBypassPriorityId = null
+                                    }
+                                    _state.update { cur ->
+                                        if (cur.activeRecordingId != null) {
+                                            cur
+                                        } else if (
+                                            cur.pendingCount != 0 ||
+                                            cur.waitingReason != null ||
+                                            cur.batteryPercent != null ||
+                                            cur.detailLabel != null
+                                        ) {
+                                            cur.copy(
+                                                pendingCount = 0,
+                                                waitingReason = null,
+                                                batteryPercent = null,
+                                                detailLabel = null,
+                                            )
+                                        } else {
+                                            cur
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -673,6 +1055,20 @@ class CallProcessingCoordinator(
             batteryLowExtra = intent.getBooleanExtra(BatteryManager.EXTRA_BATTERY_LOW, false),
             statusCharging = BatteryManager.BATTERY_STATUS_CHARGING,
             statusFull = BatteryManager.BATTERY_STATUS_FULL,
+        )
+    }
+
+    private companion object {
+        const val QUEUE_PREFS_NAME = "ai_pending_queue"
+        const val KEY_PENDING_JOBS = "pending_jobs"
+        const val STARTING_LABEL = "Starting on-device AI…"
+        const val ENQUEUE_GRACE_WINDOW_NANOS = 2_000_000_000L
+        const val BYPASS_DEBOUNCE_NANOS = 1_500_000_000L
+        val IN_PROGRESS_STATUSES = setOf(
+            AiStatus.QUEUED,
+            AiStatus.TRANSCRIBING,
+            AiStatus.SUMMARIZING,
+            AiStatus.INDEXING,
         )
     }
 }

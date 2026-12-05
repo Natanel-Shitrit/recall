@@ -1,8 +1,12 @@
 package io.github.joroizin.callrecorder.ai
 
+import io.github.joroizin.callrecorder.data.AiStatus
+import org.json.JSONArray
+import org.json.JSONObject
+
 /** Reason why queued on-device AI work is paused by WorkManager power constraints. */
 enum class AiWaitReason {
-    /** Android reports low battery (typically <= 15%). */
+    /** Android / WorkManager reports low battery (typically <= 15%). */
     LOW_BATTERY,
     /** "Process only while charging" is enabled and the device is not plugged in. */
     NOT_CHARGING,
@@ -17,14 +21,14 @@ data class BatteryStatusSnapshot(
     val batteryPercent: Int? = null,
 )
 
-/** One queued AI work item tracked so the queue can be prioritized or run immediately without power constraints. */
+/** One queued AI work item persisted so the queue survives process death and can be bypassed immediately. */
 internal data class QueuedAiJob(
     val recordingId: Long,
     val mode: String,
     val force: Boolean = false,
 )
 
-/** Contiguous batch of queued jobs sharing the same worker mode and force flag. */
+/** Contiguous batch of queued jobs sharing the same worker mode and force flag, capped for WorkManager Data limits. */
 internal data class QueuedAiJobBatch(
     val mode: String,
     val force: Boolean,
@@ -32,16 +36,60 @@ internal data class QueuedAiJobBatch(
 )
 
 /**
+ * Pure-Kotlin JSON codec for persisting [QueuedAiJob] entries across process restarts without
+ * adding SQLite migrations.
+ */
+internal object QueuedAiJobCodec {
+    fun encode(jobs: Collection<QueuedAiJob>): String {
+        val arr = JSONArray()
+        for (job in jobs) {
+            arr.put(
+                JSONObject()
+                    .put("id", job.recordingId)
+                    .put("m", job.mode)
+                    .put("f", job.force)
+            )
+        }
+        return arr.toString()
+    }
+
+    fun decode(raw: String?): List<QueuedAiJob> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val out = ArrayList<QueuedAiJob>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optLong("id", -1L)
+                if (id <= 0L) continue
+                val mode = obj.optString("m", CallProcessingWorker.MODE_PROCESS_SINGLE)
+                    .ifBlank { CallProcessingWorker.MODE_PROCESS_SINGLE }
+                val force = obj.optBoolean("f", false)
+                out.add(QueuedAiJob(recordingId = id, mode = mode, force = force))
+            }
+            out
+        }.getOrDefault(emptyList())
+    }
+}
+
+/**
  * Pure-Kotlin helpers for evaluating WorkManager battery/charging wait states, formatting user-facing
- * hints, and batching/reordering queued AI jobs when the user chooses to process immediately.
+ * hints, reconciling orphaned DB statuses, and chunking/reordering queued AI jobs.
  */
 object AiPowerConstraint {
 
     /**
-     * Fallback low-battery percentage threshold matching AOSP / WorkManager's `BatteryNotLowTracker`
-     * when `BatteryManager.EXTRA_BATTERY_LOW` is unavailable or false despite low charge while unplugged.
+     * Low-battery threshold matching AndroidX WorkManager's `BatteryNotLowTracker`
+     * (`batteryPercentage <= 0.15f`), which holds `requiresBatteryNotLow` jobs even while plugged
+     * in until charge rises above 15%.
      */
     const val LOW_BATTERY_FALLBACK_PERCENT = 15
+
+    /**
+     * Maximum recording IDs packed into a single WorkManager `Data` payload so we stay well below
+     * `Data.MAX_DATA_BYTES` (10,240 bytes -> ~1,250 longs max).
+     */
+    const val MAX_IDS_PER_WORK_REQUEST = 200
 
     fun fromBatteryExtras(
         level: Int,
@@ -58,7 +106,7 @@ object AiPowerConstraint {
             null
         }
         val isCharging = status == statusCharging || status == statusFull || plugged != 0
-        val isBatteryLow = batteryLowExtra || (!isCharging && percent != null && percent <= LOW_BATTERY_FALLBACK_PERCENT)
+        val isBatteryLow = batteryLowExtra || (percent != null && percent <= LOW_BATTERY_FALLBACK_PERCENT)
         return BatteryStatusSnapshot(
             isBatteryLow = isBatteryLow,
             isCharging = isCharging,
@@ -84,7 +132,7 @@ object AiPowerConstraint {
     fun waitingHeadline(reason: AiWaitReason): String = when (reason) {
         AiWaitReason.LOW_BATTERY -> "AI paused — low battery"
         AiWaitReason.NOT_CHARGING -> "AI paused — waiting for charger"
-        AiWaitReason.LOW_BATTERY_AND_NOT_CHARGING -> "AI paused — low battery"
+        AiWaitReason.LOW_BATTERY_AND_NOT_CHARGING -> "AI paused — low battery & unplugged"
     }
 
     fun waitingHint(reason: AiWaitReason, batteryPercent: Int? = null): String {
@@ -104,20 +152,22 @@ object AiPowerConstraint {
         return when (reason) {
             AiWaitReason.LOW_BATTERY -> "Paused — low battery$pctSuffix"
             AiWaitReason.NOT_CHARGING -> "Paused — waiting for charger"
-            AiWaitReason.LOW_BATTERY_AND_NOT_CHARGING -> "Paused — waiting for charger$pctSuffix"
+            AiWaitReason.LOW_BATTERY_AND_NOT_CHARGING -> "Paused — low battery & unplugged$pctSuffix"
         }
     }
 
     /**
      * Reorders queued jobs (moving [priorityRecordingId] to the front when present), deduplicates
      * by recording ID while preserving `force = true`, and groups consecutive compatible jobs into
-     * worker batches.
+     * worker batches capped at [maxBatchSize] IDs each.
      */
     internal fun batchJobsForImmediateRun(
         jobs: List<QueuedAiJob>,
         priorityRecordingId: Long? = null,
+        maxBatchSize: Int = MAX_IDS_PER_WORK_REQUEST,
     ): List<QueuedAiJobBatch> {
         if (jobs.isEmpty()) return emptyList()
+        val cap = maxBatchSize.coerceAtLeast(1)
 
         // Deduplicate by recordingId, preferring MODE_PROCESS_SINGLE over reindex and preserving force=true.
         val deduped = LinkedHashMap<Long, QueuedAiJob>(jobs.size)
@@ -150,7 +200,7 @@ object AiPowerConstraint {
         val batches = ArrayList<QueuedAiJobBatch>()
         for (job in ordered) {
             val last = batches.lastOrNull()
-            if (last != null && last.mode == job.mode && last.force == job.force) {
+            if (last != null && last.mode == job.mode && last.force == job.force && last.recordingIds.size < cap) {
                 batches[batches.lastIndex] = last.copy(recordingIds = last.recordingIds + job.recordingId)
             } else {
                 batches.add(
@@ -163,5 +213,24 @@ object AiPowerConstraint {
             }
         }
         return batches
+    }
+
+    /**
+     * Returns which in-progress [AiStatus] values in SQLite are orphaned given WorkManager's live
+     * state. Used on app startup and when WorkManager work finishes/cancels so recordings can never
+     * stay permanently stuck in "Queued for AI…" or "Transcribing…" if a job was dropped or crashed.
+     */
+    fun orphanedStatusesToReset(
+        hasRunningWork: Boolean,
+        hasEnqueuedWork: Boolean,
+        hasActiveLocalRecording: Boolean,
+        withinRecentEnqueueGraceWindow: Boolean,
+    ): Set<AiStatus> {
+        if (hasRunningWork || hasActiveLocalRecording) return emptySet()
+        if (hasEnqueuedWork) {
+            return setOf(AiStatus.TRANSCRIBING, AiStatus.SUMMARIZING, AiStatus.INDEXING)
+        }
+        if (withinRecentEnqueueGraceWindow) return emptySet()
+        return setOf(AiStatus.QUEUED, AiStatus.TRANSCRIBING, AiStatus.SUMMARIZING, AiStatus.INDEXING)
     }
 }

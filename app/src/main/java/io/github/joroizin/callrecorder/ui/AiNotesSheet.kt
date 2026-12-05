@@ -73,6 +73,7 @@ fun AiNotesSheet(
     player: PlayerController,
     onProcess: (Recording, Boolean) -> Unit,
     onProcessNow: (Recording) -> Unit,
+    onCancelQueue: () -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -84,6 +85,11 @@ fun AiNotesSheet(
         AiStatus.SUMMARIZING,
         AiStatus.INDEXING,
     )
+    val sheetWaitReason = if (recording.aiStatus == AiStatus.QUEUED && aiState.isWaitingOnPower) {
+        aiState.waitingReason
+    } else {
+        null
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -128,7 +134,10 @@ fun AiNotesSheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                     val statusMeta = buildList {
-                        add(aiStatusLabel(recording.aiStatus))
+                        add(
+                            sheetWaitReason?.let { AiPowerConstraint.waitingHeadline(it) }
+                                ?: aiStatusLabel(recording.aiStatus)
+                        )
                         recording.language?.takeIf { it.isNotBlank() }?.let { add(it.uppercase()) }
                         if (recording.durationMs > 0L) {
                             add(RecordingsListBuilder.formatDurationFast(recording.durationMs))
@@ -227,14 +236,22 @@ fun AiNotesSheet(
                         }
 
                         if (waitReason != null) {
-                            FilledTonalButton(
-                                onClick = { onProcessNow(recording) },
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = MaterialTheme.colorScheme.tertiary,
-                                    contentColor = MaterialTheme.colorScheme.onTertiary,
-                                ),
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("Process now")
+                                FilledTonalButton(
+                                    onClick = { onProcessNow(recording) },
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.tertiary,
+                                        contentColor = MaterialTheme.colorScheme.onTertiary,
+                                    ),
+                                ) {
+                                    Text("Process now")
+                                }
+                                TextButton(onClick = onCancelQueue) {
+                                    Text("Cancel")
+                                }
                             }
                         } else if (progress != null) {
                             val animated by animateFloatAsState(

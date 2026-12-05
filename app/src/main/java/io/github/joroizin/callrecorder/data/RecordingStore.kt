@@ -268,10 +268,16 @@ class RecordingStore(context: Context) {
                                 put("direction", file.direction.name)
                             }
                             if (contentChanged) {
-                                // Underlying audio changed: reset AI state so it can be re-processed.
+                                // Underlying audio changed: clear stale AI notes so it can be re-processed cleanly.
                                 put("started_at", file.startedAt)
+                                putNull("transcript")
+                                putNull("transcript_segments")
+                                putNull("language")
+                                putNull("summary")
+                                putNull("key_points")
                                 put("ai_status", AiStatus.NONE.name)
                                 putNull("ai_error")
+                                put("ai_processed_at", 0L)
                             }
                         }
                         wdb.update(TABLE, cv, "id = ?", arrayOf(existing.id.toString()))
@@ -348,6 +354,81 @@ class RecordingStore(context: Context) {
         patchRecordingInMemory(id) { it.copy(aiStatus = status, aiError = error?.take(400)) }
     }
 
+    /** Batch-updates [ai_status] for multiple recordings in a single SQLite transaction. */
+    @Synchronized
+    fun setAiStatusBatch(ids: Collection<Long>, status: AiStatus) {
+        if (ids.isEmpty()) return
+        val idSet = ids.toHashSet()
+        val wdb = db.writableDatabase
+        wdb.beginTransaction()
+        try {
+            val cv = ContentValues(2).apply {
+                put("ai_status", status.name)
+                putNull("ai_error")
+            }
+            for (id in idSet) {
+                wdb.update(TABLE, cv, "id = ?", arrayOf(id.toString()))
+            }
+            wdb.setTransactionSuccessful()
+        } finally {
+            wdb.endTransaction()
+        }
+        val current = _recordings.value
+        val patched = ArrayList<Recording>(current.size)
+        for (rec in current) {
+            patched += if (rec.id in idSet) rec.copy(aiStatus = status, aiError = null) else rec
+        }
+        _recordings.value = patched
+    }
+
+    /**
+     * Resets all recordings currently in [statuses] in a single transaction. Recordings whose IDs
+     * are in [overrideToQueuedIds] are restored to [AiStatus.QUEUED] (e.g. crashed mid-run while
+     * WorkManager still has them queued); all others fall back to [AiStatus.DONE] or [AiStatus.NONE].
+     */
+    @Synchronized
+    fun resetStatusesToFallback(
+        statuses: Set<AiStatus>,
+        overrideToQueuedIds: Set<Long> = emptySet(),
+    ): Int {
+        if (statuses.isEmpty()) return 0
+        val current = _recordings.value
+        val targets = current.filter { it.aiStatus in statuses }
+        if (targets.isEmpty()) return 0
+
+        val updates = HashMap<Long, AiStatus>(targets.size)
+        for (rec in targets) {
+            updates[rec.id] = when {
+                rec.id in overrideToQueuedIds -> AiStatus.QUEUED
+                rec.hasAiNotes -> AiStatus.DONE
+                else -> AiStatus.NONE
+            }
+        }
+
+        val wdb = db.writableDatabase
+        wdb.beginTransaction()
+        try {
+            val cv = ContentValues(2)
+            for ((id, nextStatus) in updates) {
+                cv.clear()
+                cv.put("ai_status", nextStatus.name)
+                cv.putNull("ai_error")
+                wdb.update(TABLE, cv, "id = ?", arrayOf(id.toString()))
+            }
+            wdb.setTransactionSuccessful()
+        } finally {
+            wdb.endTransaction()
+        }
+
+        val patched = ArrayList<Recording>(current.size)
+        for (rec in current) {
+            val next = updates[rec.id]
+            patched += if (next != null) rec.copy(aiStatus = next, aiError = null) else rec
+        }
+        _recordings.value = patched
+        return updates.size
+    }
+
     /** Clears all saved AI notes, segments, chunks, and FTS entry for [id] before a forced re-process. */
     @Synchronized
     fun clearAiNotes(id: Long) {
@@ -397,8 +478,10 @@ class RecordingStore(context: Context) {
                 put("transcript_segments", SegmentJson.encode(segments))
                 if (language.isNullOrBlank()) putNull("language") else put("language", language)
             }
-            wdb.update(TABLE, cv, "id = ?", arrayOf(id.toString()))
-            upsertFtsRow(wdb, id, transcript = transcript, summary = getById(id)?.summary.orEmpty())
+            val updated = wdb.update(TABLE, cv, "id = ?", arrayOf(id.toString()))
+            if (updated > 0) {
+                upsertFtsRow(wdb, id, transcript = transcript, summary = getById(id)?.summary.orEmpty())
+            }
             wdb.setTransactionSuccessful()
         } finally {
             wdb.endTransaction()
@@ -418,14 +501,16 @@ class RecordingStore(context: Context) {
                 put("summary", summary)
                 put("key_points", encodeKeyPoints(keyPoints))
             }
-            wdb.update(TABLE, cv, "id = ?", arrayOf(id.toString()))
-            val rec = getById(id)
-            upsertFtsRow(
-                wdb,
-                id,
-                transcript = rec?.transcript.orEmpty(),
-                summary = (listOf(summary) + keyPoints).joinToString("\n"),
-            )
+            val updated = wdb.update(TABLE, cv, "id = ?", arrayOf(id.toString()))
+            if (updated > 0) {
+                val rec = getById(id)
+                upsertFtsRow(
+                    wdb,
+                    id,
+                    transcript = rec?.transcript.orEmpty(),
+                    summary = (listOf(summary) + keyPoints).joinToString("\n"),
+                )
+            }
             wdb.setTransactionSuccessful()
         } finally {
             wdb.endTransaction()
@@ -436,6 +521,7 @@ class RecordingStore(context: Context) {
     /** Replaces all retrieval chunks & optional embeddings for [recordingId]. */
     @Synchronized
     fun replaceChunks(recordingId: Long, chunks: List<TranscriptChunk>) {
+        if (getById(recordingId) == null) return
         val wdb = db.writableDatabase
         wdb.beginTransaction()
         try {

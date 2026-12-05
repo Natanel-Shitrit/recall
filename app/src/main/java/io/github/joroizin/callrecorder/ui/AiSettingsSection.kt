@@ -466,8 +466,17 @@ fun AiSettingsSection(modifier: Modifier = Modifier) {
                         OutlinedButton(
                             enabled = importingSlot == null && !aiState.isBusy,
                             onClick = {
-                                app.aiCoordinator.reindexMissingEmbeddings()
-                                Toast.makeText(context, "Checking calls to re-index…", Toast.LENGTH_SHORT).show()
+                                scope.launch(Dispatchers.IO) {
+                                    val count = app.aiCoordinator.reindexMissingEmbeddings()
+                                    withContext(Dispatchers.Main) {
+                                        val msg = if (count > 0) {
+                                            "Queued $count call(s) to re-index"
+                                        } else {
+                                            "All transcripts are already indexed"
+                                        }
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
                             },
                         ) { Text("Re-index") }
                         TextButton(
@@ -558,7 +567,11 @@ fun AiSettingsSection(modifier: Modifier = Modifier) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (waitReason != null) {
                         FilledTonalButton(
-                            onClick = { app.aiCoordinator.processPendingNow() },
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    app.aiCoordinator.processPendingNow()
+                                }
+                            },
                             colors = ButtonDefaults.filledTonalButtonColors(
                                 containerColor = MaterialTheme.colorScheme.tertiary,
                                 contentColor = MaterialTheme.colorScheme.onTertiary,
@@ -566,15 +579,30 @@ fun AiSettingsSection(modifier: Modifier = Modifier) {
                         ) { Text("Process now") }
                     } else {
                         FilledTonalButton(
-                            enabled = settings.hasSttModel && !aiState.isBusy,
+                            enabled = (settings.hasSttModel || settings.hasLlmModel || settings.hasEmbedModel) && !aiState.isBusy,
                             onClick = {
-                                app.aiCoordinator.enqueueAllUnprocessed()
-                                Toast.makeText(context, "Queued unprocessed calls", Toast.LENGTH_SHORT).show()
+                                scope.launch(Dispatchers.IO) {
+                                    val count = app.aiCoordinator.enqueueAllUnprocessed()
+                                    withContext(Dispatchers.Main) {
+                                        val msg = if (count > 0) {
+                                            "Queued $count unprocessed call(s)"
+                                        } else {
+                                            "All calls are already processed"
+                                        }
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
                             },
                         ) { Text("Process unprocessed") }
                     }
                     if (aiState.isBusy) {
-                        OutlinedButton(onClick = { app.aiCoordinator.cancelAll() }) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    app.aiCoordinator.cancelAll()
+                                }
+                            },
+                        ) {
                             Text("Cancel queue")
                         }
                     }

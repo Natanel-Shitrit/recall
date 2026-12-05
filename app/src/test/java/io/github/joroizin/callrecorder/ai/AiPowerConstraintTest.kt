@@ -1,5 +1,6 @@
 package io.github.joroizin.callrecorder.ai
 
+import io.github.joroizin.callrecorder.data.AiStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -9,7 +10,7 @@ import org.junit.Test
 class AiPowerConstraintTest {
 
     @Test
-    fun parsesBatteryExtrasForChargingAndLowStates() {
+    fun parsesBatteryExtrasMatchingWorkManagerBatteryNotLowSemantics() {
         val lowUnplugged = AiPowerConstraint.fromBatteryExtras(
             level = 12,
             scale = 100,
@@ -23,7 +24,8 @@ class AiPowerConstraintTest {
         assertFalse(lowUnplugged.isCharging)
         assertEquals(12, lowUnplugged.batteryPercent)
 
-        val lowButCharging = AiPowerConstraint.fromBatteryExtras(
+        // WorkManager's BatteryNotLowTracker still considers <= 15% low even while plugged in.
+        val lowWhileCharging = AiPowerConstraint.fromBatteryExtras(
             level = 12,
             scale = 100,
             status = 2, // CHARGING
@@ -32,9 +34,22 @@ class AiPowerConstraintTest {
             statusCharging = 2,
             statusFull = 5,
         )
-        assertFalse(lowButCharging.isBatteryLow)
-        assertTrue(lowButCharging.isCharging)
-        assertEquals(12, lowButCharging.batteryPercent)
+        assertTrue(lowWhileCharging.isBatteryLow)
+        assertTrue(lowWhileCharging.isCharging)
+        assertEquals(12, lowWhileCharging.batteryPercent)
+
+        val healthyCharging = AiPowerConstraint.fromBatteryExtras(
+            level = 22,
+            scale = 100,
+            status = 2,
+            plugged = 1,
+            batteryLowExtra = false,
+            statusCharging = 2,
+            statusFull = 5,
+        )
+        assertFalse(healthyCharging.isBatteryLow)
+        assertTrue(healthyCharging.isCharging)
+        assertEquals(22, healthyCharging.batteryPercent)
 
         val systemFlaggedLow = AiPowerConstraint.fromBatteryExtras(
             level = 18,
@@ -53,7 +68,8 @@ class AiPowerConstraintTest {
     fun evaluatesWaitReasonAcrossAllConstraintCombinations() {
         val healthyUnplugged = BatteryStatusSnapshot(isBatteryLow = false, isCharging = false, batteryPercent = 64)
         val lowUnplugged = BatteryStatusSnapshot(isBatteryLow = true, isCharging = false, batteryPercent = 11)
-        val charging = BatteryStatusSnapshot(isBatteryLow = false, isCharging = true, batteryPercent = 14)
+        val lowCharging = BatteryStatusSnapshot(isBatteryLow = true, isCharging = true, batteryPercent = 12)
+        val healthyCharging = BatteryStatusSnapshot(isBatteryLow = false, isCharging = true, batteryPercent = 25)
 
         assertNull(
             AiPowerConstraint.evaluateWaitReason(
@@ -68,6 +84,14 @@ class AiPowerConstraintTest {
                 requiresBatteryNotLow = true,
                 requiresCharging = false,
                 battery = lowUnplugged,
+            )
+        )
+        assertEquals(
+            AiWaitReason.LOW_BATTERY,
+            AiPowerConstraint.evaluateWaitReason(
+                requiresBatteryNotLow = true,
+                requiresCharging = true,
+                battery = lowCharging,
             )
         )
         assertEquals(
@@ -90,7 +114,7 @@ class AiPowerConstraintTest {
             AiPowerConstraint.evaluateWaitReason(
                 requiresBatteryNotLow = true,
                 requiresCharging = true,
-                battery = charging,
+                battery = healthyCharging,
             )
         )
         assertNull(
@@ -103,15 +127,17 @@ class AiPowerConstraintTest {
     }
 
     @Test
-    fun formatsUserFacingHintsWithOptionalBatteryPercent() {
+    fun formatsUserFacingHintsWithConsistentCopy() {
         assertTrue(AiPowerConstraint.waitingHint(AiWaitReason.LOW_BATTERY, 12).contains("12%"))
         assertFalse(AiPowerConstraint.waitingHint(AiWaitReason.LOW_BATTERY, null).contains("%"))
         assertTrue(AiPowerConstraint.waitingHint(AiWaitReason.NOT_CHARGING, 70).contains("Process only while charging"))
         assertTrue(AiPowerConstraint.waitingCompactHint(AiWaitReason.LOW_BATTERY, 9).contains("9%"))
+        assertTrue(AiPowerConstraint.waitingHeadline(AiWaitReason.LOW_BATTERY_AND_NOT_CHARGING).contains("unplugged"))
+        assertTrue(AiPowerConstraint.waitingCompactHint(AiWaitReason.LOW_BATTERY_AND_NOT_CHARGING, 10).contains("unplugged (10%)"))
     }
 
     @Test
-    fun batchesAndPrioritizesQueuedJobsForImmediateRun() {
+    fun batchesPrioritizesAndChunksLargeQueuesUnderWorkManagerDataLimit() {
         val jobs = listOf(
             QueuedAiJob(10L, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false),
             QueuedAiJob(20L, CallProcessingWorker.MODE_PROCESS_SINGLE, force = true),
@@ -125,7 +151,6 @@ class AiPowerConstraintTest {
             priorityRecordingId = 30L,
         )
 
-        // 30L moved first (merged as MODE_PROCESS_SINGLE, force=false) and grouped with 10L
         assertEquals(3, batches.size)
         assertEquals(
             QueuedAiJobBatch(CallProcessingWorker.MODE_PROCESS_SINGLE, force = false, listOf(30L, 10L)),
@@ -139,6 +164,15 @@ class AiPowerConstraintTest {
             QueuedAiJobBatch(CallProcessingWorker.MODE_REINDEX_EMBEDDINGS, force = false, listOf(40L)),
             batches[2],
         )
+
+        // Verify chunking splits large queues into <= MAX_IDS_PER_WORK_REQUEST batches
+        val largeQueue = (1L..550L).map { QueuedAiJob(it, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false) }
+        val chunked = AiPowerConstraint.batchJobsForImmediateRun(largeQueue)
+        assertEquals(3, chunked.size)
+        assertEquals(200, chunked[0].recordingIds.size)
+        assertEquals(200, chunked[1].recordingIds.size)
+        assertEquals(150, chunked[2].recordingIds.size)
+        assertEquals(550, chunked.sumOf { it.recordingIds.size })
     }
 
     @Test
@@ -152,6 +186,20 @@ class AiPowerConstraintTest {
         assertEquals(1, batches.size)
         assertTrue(batches.single().force)
         assertEquals(listOf(5L), batches.single().recordingIds)
+    }
+
+    @Test
+    fun roundTripsPersistedQueueAndHandlesCorruptInputSafely() {
+        val jobs = listOf(
+            QueuedAiJob(101L, CallProcessingWorker.MODE_PROCESS_SINGLE, force = true),
+            QueuedAiJob(202L, CallProcessingWorker.MODE_REINDEX_EMBEDDINGS, force = false),
+        )
+        val encoded = QueuedAiJobCodec.encode(jobs)
+        assertEquals(jobs, QueuedAiJobCodec.decode(encoded))
+
+        assertEquals(emptyList<QueuedAiJob>(), QueuedAiJobCodec.decode(null))
+        assertEquals(emptyList<QueuedAiJob>(), QueuedAiJobCodec.decode(""))
+        assertEquals(emptyList<QueuedAiJob>(), QueuedAiJobCodec.decode("{not-json"))
     }
 
     @Test
@@ -172,5 +220,54 @@ class AiPowerConstraintTest {
         val idle = waiting.copy(pendingCount = 0)
         assertFalse(idle.isBusy)
         assertFalse(idle.isWaitingOnPower)
+    }
+
+    @Test
+    fun identifiesOrphanedStatusesBasedOnWorkManagerState() {
+        assertEquals(
+            emptySet<AiStatus>(),
+            AiPowerConstraint.orphanedStatusesToReset(
+                hasRunningWork = true,
+                hasEnqueuedWork = true,
+                hasActiveLocalRecording = false,
+                withinRecentEnqueueGraceWindow = false,
+            ),
+        )
+        assertEquals(
+            emptySet<AiStatus>(),
+            AiPowerConstraint.orphanedStatusesToReset(
+                hasRunningWork = false,
+                hasEnqueuedWork = false,
+                hasActiveLocalRecording = true,
+                withinRecentEnqueueGraceWindow = false,
+            ),
+        )
+        assertEquals(
+            setOf(AiStatus.TRANSCRIBING, AiStatus.SUMMARIZING, AiStatus.INDEXING),
+            AiPowerConstraint.orphanedStatusesToReset(
+                hasRunningWork = false,
+                hasEnqueuedWork = true,
+                hasActiveLocalRecording = false,
+                withinRecentEnqueueGraceWindow = false,
+            ),
+        )
+        assertEquals(
+            setOf(AiStatus.QUEUED, AiStatus.TRANSCRIBING, AiStatus.SUMMARIZING, AiStatus.INDEXING),
+            AiPowerConstraint.orphanedStatusesToReset(
+                hasRunningWork = false,
+                hasEnqueuedWork = false,
+                hasActiveLocalRecording = false,
+                withinRecentEnqueueGraceWindow = false,
+            ),
+        )
+        assertEquals(
+            emptySet<AiStatus>(),
+            AiPowerConstraint.orphanedStatusesToReset(
+                hasRunningWork = false,
+                hasEnqueuedWork = false,
+                hasActiveLocalRecording = false,
+                withinRecentEnqueueGraceWindow = true,
+            ),
+        )
     }
 }

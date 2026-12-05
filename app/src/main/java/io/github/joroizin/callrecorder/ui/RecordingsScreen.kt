@@ -393,14 +393,28 @@ fun RecordingsScreen(
     }
     val onShowMetadata = remember { { rec: Recording -> inspectingMetadata = rec } }
     val onOpenAiNotes = remember { { rec: Recording -> inspectingAiNotesId = rec.id } }
-    val onProcessAi = remember(app) {
+    val onProcessAi = remember(app, scope) {
         { rec: Recording, force: Boolean ->
-            app.aiCoordinator.enqueueRecording(rec.id, force = force)
+            scope.launch(Dispatchers.IO) {
+                app.aiCoordinator.enqueueRecording(rec.id, force = force)
+            }
+            Unit
         }
     }
-    val onProcessNow = remember(app) {
+    val onProcessNow = remember(app, scope) {
         { rec: Recording? ->
-            app.aiCoordinator.processPendingNow(priorityRecordingId = rec?.id)
+            scope.launch(Dispatchers.IO) {
+                app.aiCoordinator.processPendingNow(priorityRecordingId = rec?.id)
+            }
+            Unit
+        }
+    }
+    val onCancelAiQueue = remember(app, scope) {
+        {
+            scope.launch(Dispatchers.IO) {
+                app.aiCoordinator.cancelAll()
+            }
+            Unit
         }
     }
     val onShare = remember(context) { { rec: Recording -> shareRecording(context, rec) } }
@@ -475,7 +489,7 @@ fun RecordingsScreen(
                                 activeTitle = activeRec?.title,
                                 onOpenActive = activeRec?.let { rec -> { onOpenAiNotes(rec) } },
                                 onProcessNow = { onProcessNow(null) },
-                                onCancel = { app.aiCoordinator.cancelAll() },
+                                onCancel = onCancelAiQueue,
                             )
                         }
                     }
@@ -714,6 +728,7 @@ fun RecordingsScreen(
                 player = player,
                 onProcess = onProcessAi,
                 onProcessNow = { target -> onProcessNow(target) },
+                onCancelQueue = onCancelAiQueue,
                 onOpenSettings = onOpenSettings,
                 onDismiss = { inspectingAiNotesId = null },
             )
@@ -730,12 +745,16 @@ fun RecordingsScreen(
                 scope.launch(Dispatchers.IO) {
                     runCatching { DocumentsContract.deleteDocument(context.contentResolver, recording.contentUri) }
                     app.store.delete(recording.id)
+                    app.aiCoordinator.onRecordingsDeleted(listOf(recording.id))
                 }
                 pendingDelete = null
             },
             onRemoveOnly = {
                 if (player.currentId == recording.id) player.release()
-                app.store.delete(recording.id)
+                scope.launch(Dispatchers.IO) {
+                    app.store.delete(recording.id)
+                    app.aiCoordinator.onRecordingsDeleted(listOf(recording.id))
+                }
                 pendingDelete = null
             },
             onDismiss = { pendingDelete = null },
@@ -1356,7 +1375,16 @@ private fun AiProcessingBanner(
                         )
                         val sub = buildList {
                             aiState.detailLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
-                            if (aiState.pendingCount > 1) add("${aiState.pendingCount} calls queued")
+                            val remainingAfterActive = if (aiState.activeRecordingId != null) {
+                                (aiState.pendingCount - 1).coerceAtLeast(0)
+                            } else {
+                                aiState.pendingCount
+                            }
+                            if (aiState.activeRecordingId != null && remainingAfterActive > 0) {
+                                add("$remainingAfterActive more queued")
+                            } else if (aiState.activeRecordingId == null && remainingAfterActive > 1) {
+                                add("$remainingAfterActive calls queued")
+                            }
                         }.joinToString(" · ")
                         if (sub.isNotBlank()) {
                             Text(
