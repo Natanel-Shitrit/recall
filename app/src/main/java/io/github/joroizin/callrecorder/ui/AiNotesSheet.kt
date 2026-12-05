@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.joroizin.callrecorder.R
+import io.github.joroizin.callrecorder.ai.AiPowerConstraint
 import io.github.joroizin.callrecorder.ai.MatchReason
 import io.github.joroizin.callrecorder.ai.ProcessingState
 import io.github.joroizin.callrecorder.ai.SearchHit
@@ -70,6 +72,7 @@ fun AiNotesSheet(
     aiState: ProcessingState,
     player: PlayerController,
     onProcess: (Recording, Boolean) -> Unit,
+    onProcessNow: (Recording) -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -151,13 +154,22 @@ fun AiNotesSheet(
 
             if (isBusy) {
                 val isActiveHere = aiState.activeRecordingId == recording.id
+                val waitReason = if (recording.aiStatus == AiStatus.QUEUED && aiState.isWaitingOnPower) {
+                    aiState.waitingReason
+                } else {
+                    null
+                }
                 val progress = if (isActiveHere) aiState.progress else null
                 val detail = if (isActiveHere) aiState.detailLabel else null
                 val pct = progress?.let { "${(it.coerceIn(0f, 1f) * 100f).toInt()}%" }
 
                 Surface(
                     shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                    color = if (waitReason != null) {
+                        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -169,14 +181,28 @@ fun AiNotesSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Column(Modifier.weight(1f)) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
                                 Text(
-                                    text = aiStatusLabel(recording.aiStatus),
+                                    text = waitReason?.let { AiPowerConstraint.waitingHeadline(it) }
+                                        ?: aiStatusLabel(recording.aiStatus),
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = if (waitReason != null) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
                                 )
-                                if (!detail.isNullOrBlank()) {
+                                if (waitReason != null) {
+                                    Text(
+                                        text = AiPowerConstraint.waitingHint(waitReason, aiState.batteryPercent),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
+                                    )
+                                } else if (!detail.isNullOrBlank()) {
                                     Text(
                                         text = detail,
                                         style = MaterialTheme.typography.bodySmall,
@@ -184,7 +210,7 @@ fun AiNotesSheet(
                                     )
                                 }
                             }
-                            if (pct != null) {
+                            if (waitReason == null && pct != null) {
                                 Surface(
                                     shape = RoundedCornerShape(999.dp),
                                     color = MaterialTheme.colorScheme.primary,
@@ -200,7 +226,17 @@ fun AiNotesSheet(
                             }
                         }
 
-                        if (progress != null) {
+                        if (waitReason != null) {
+                            FilledTonalButton(
+                                onClick = { onProcessNow(recording) },
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.tertiary,
+                                    contentColor = MaterialTheme.colorScheme.onTertiary,
+                                ),
+                            ) {
+                                Text("Process now")
+                            }
+                        } else if (progress != null) {
                             val animated by animateFloatAsState(
                                 targetValue = progress.coerceIn(0.02f, 1f),
                                 label = "ai-sheet-progress",

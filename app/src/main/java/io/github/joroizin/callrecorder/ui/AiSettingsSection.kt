@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -50,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.joroizin.callrecorder.R
 import io.github.joroizin.callrecorder.ai.AiCapabilities
+import io.github.joroizin.callrecorder.ai.AiPowerConstraint
 import io.github.joroizin.callrecorder.ai.LlmModelFormat
 import io.github.joroizin.callrecorder.ai.ModelFormatDetector
 import io.github.joroizin.callrecorder.ai.ModelSlot
@@ -502,39 +504,75 @@ fun AiSettingsSection(modifier: Modifier = Modifier) {
                     .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val waitReason = if (aiState.isWaitingOnPower) aiState.waitingReason else null
                 if (aiState.isBusy) {
-                    val stageLabel = aiState.detailLabel?.takeIf { it.isNotBlank() } ?: when (aiState.activeStage) {
-                        AiStatus.TRANSCRIBING -> "Transcribing on device…"
-                        AiStatus.SUMMARIZING -> "Summarizing on device…"
-                        AiStatus.INDEXING -> "Indexing for Smart Search…"
-                        else -> "AI queue active (${aiState.pendingCount} pending)…"
-                    }
-                    val pctText = aiState.progress?.let { " · ${(it.coerceIn(0f, 1f) * 100f).toInt()}%" }.orEmpty()
-                    Text(
-                        text = "$stageLabel$pctText",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    val p = aiState.progress
-                    if (p != null) {
-                        LinearProgressIndicator(
-                            progress = { p.coerceIn(0.02f, 1f) },
+                    if (waitReason != null) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
                             modifier = Modifier.fillMaxWidth(),
-                        )
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = AiPowerConstraint.waitingHeadline(waitReason),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                )
+                                Text(
+                                    text = AiPowerConstraint.waitingHint(waitReason, aiState.batteryPercent),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
+                                )
+                            }
+                        }
                     } else {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        val stageLabel = aiState.detailLabel?.takeIf { it.isNotBlank() } ?: when (aiState.activeStage) {
+                            AiStatus.TRANSCRIBING -> "Transcribing on device…"
+                            AiStatus.SUMMARIZING -> "Summarizing on device…"
+                            AiStatus.INDEXING -> "Indexing for Smart Search…"
+                            else -> "AI queue active (${aiState.pendingCount} pending)…"
+                        }
+                        val pctText = aiState.progress?.let { " · ${(it.coerceIn(0f, 1f) * 100f).toInt()}%" }.orEmpty()
+                        Text(
+                            text = "$stageLabel$pctText",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        val p = aiState.progress
+                        if (p != null) {
+                            LinearProgressIndicator(
+                                progress = { p.coerceIn(0.02f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
                     }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(
-                        enabled = settings.hasSttModel && !aiState.isBusy,
-                        onClick = {
-                            app.aiCoordinator.enqueueAllUnprocessed()
-                            Toast.makeText(context, "Queued unprocessed calls", Toast.LENGTH_SHORT).show()
-                        },
-                    ) { Text("Process unprocessed") }
+                    if (waitReason != null) {
+                        FilledTonalButton(
+                            onClick = { app.aiCoordinator.processPendingNow() },
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.tertiary,
+                                contentColor = MaterialTheme.colorScheme.onTertiary,
+                            ),
+                        ) { Text("Process now") }
+                    } else {
+                        FilledTonalButton(
+                            enabled = settings.hasSttModel && !aiState.isBusy,
+                            onClick = {
+                                app.aiCoordinator.enqueueAllUnprocessed()
+                                Toast.makeText(context, "Queued unprocessed calls", Toast.LENGTH_SHORT).show()
+                            },
+                        ) { Text("Process unprocessed") }
+                    }
                     if (aiState.isBusy) {
                         OutlinedButton(onClick = { app.aiCoordinator.cancelAll() }) {
                             Text("Cancel queue")

@@ -46,7 +46,7 @@ class CallProcessingWorker(
             DiagLog.log("ai: worker error (${e.javaClass.simpleName})")
             Result.failure()
         } finally {
-            coordinator.onWorkerFinished()
+            coordinator.onWorkerFinished(wasStopped = isStopped)
         }
     }
 
