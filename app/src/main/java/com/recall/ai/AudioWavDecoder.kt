@@ -478,7 +478,12 @@ object PcmResampler {
  */
 object AudioWavDecoder {
 
-    fun decodeTo16kMonoWav(context: Context, sourceUri: Uri, outputWav: File) {
+    fun decodeTo16kMonoWav(
+        context: Context,
+        sourceUri: Uri,
+        outputWav: File,
+        applyConditioning: Boolean = true,
+    ) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -507,7 +512,7 @@ object AudioWavDecoder {
             var sampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var channels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             var resampler = StatefulSincResampler(sampleRate, PcmResampler.TARGET_SAMPLE_RATE)
-            val conditioner = TelephonyAudioConditioner(PcmResampler.TARGET_SAMPLE_RATE)
+            val conditioner = if (applyConditioning) TelephonyAudioConditioner(PcmResampler.TARGET_SAMPLE_RATE) else null
             var totalPcmBytes = 0L
 
             outputWav.parentFile?.mkdirs()
@@ -548,7 +553,7 @@ object AudioWavDecoder {
                                 val mono = PcmResampler.toMono(pcm, channels)
                                 val resampled = resampler.process(mono)
                                 if (resampled.isNotEmpty()) {
-                                    conditioner.processInPlace(resampled)
+                                    conditioner?.processInPlace(resampled)
                                     PcmResampler.writePcm16(out, resampled)
                                     totalPcmBytes += resampled.size * 2L
                                 }
@@ -568,7 +573,7 @@ object AudioWavDecoder {
                             if (newSr != sampleRate) {
                                 val flushed = resampler.flush()
                                 if (flushed.isNotEmpty()) {
-                                    conditioner.processInPlace(flushed)
+                                    conditioner?.processInPlace(flushed)
                                     PcmResampler.writePcm16(out, flushed)
                                     totalPcmBytes += flushed.size * 2L
                                 }
@@ -583,7 +588,7 @@ object AudioWavDecoder {
                 }
                 val finalTail = resampler.flush()
                 if (finalTail.isNotEmpty()) {
-                    conditioner.processInPlace(finalTail)
+                    conditioner?.processInPlace(finalTail)
                     PcmResampler.writePcm16(out, finalTail)
                     totalPcmBytes += finalTail.size * 2L
                 }
@@ -602,6 +607,41 @@ object AudioWavDecoder {
             runCatching { codec?.release() }
             runCatching { extractor.release() }
         }
+    }
+
+    /**
+     * Generates (or returns a cached) 16 kHz DSP-conditioned WAV preview of [sourceUri] in
+     * `cacheDir` so the user can A/B listen to the exact audio fed into Whisper & diarization.
+     * Prunes older preview WAVs so cache stays bounded to the 3 most recent calls.
+     */
+    fun getOrCreateConditionedPreviewWav(
+        context: Context,
+        recordingId: Long,
+        sourceUri: Uri,
+        sourceLastModified: Long,
+    ): File {
+        val dir = File(context.applicationContext.cacheDir, "ai_audio_preview").apply { mkdirs() }
+        val target = File(dir, "preview_${recordingId}_${sourceLastModified}.wav")
+        if (target.exists() && target.length() > 44L) return target
+
+        val tmp = File(dir, "preview_${recordingId}_${sourceLastModified}.tmp")
+        try {
+            decodeTo16kMonoWav(context, sourceUri, tmp, applyConditioning = true)
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        }
+        // Keep only the 3 newest preview WAVs in cacheDir.
+        dir.listFiles { f -> f.isFile && f.name.endsWith(".wav") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.drop(3)
+            ?.forEach { it.delete() }
+        return target
     }
 
     fun readWavAsFloatArray(wavFile: File): FloatArray =

@@ -22,29 +22,48 @@ class PlayerController {
         private set
     var playbackSpeed by mutableFloatStateOf(1.0f)
         private set
+    var playingProcessed by mutableStateOf(false)
+        private set
 
     private var player: MediaPlayer? = null
 
-    fun toggle(context: Context, id: Long, uri: Uri) {
-        if (currentId == id && player != null) {
+    fun toggle(context: Context, id: Long, uri: Uri, isProcessed: Boolean = false) {
+        if (currentId == id && playingProcessed == isProcessed && player != null) {
             if (isPlaying) pause() else resume()
             return
         }
-        start(context, id, uri, 0)
+        val keepPos = if (currentId == id && player != null) positionMs else 0
+        start(context, id, uri, keepPos, isProcessed)
+    }
+
+    /** Switches between original and DSP-processed audio for [id] at the same timestamp. */
+    fun switchSource(context: Context, id: Long, uri: Uri, isProcessed: Boolean) {
+        val keepPos = if (currentId == id && player != null) positionMs else 0
+        if (currentId == id && playingProcessed == isProcessed && player != null) {
+            if (!isPlaying) resume()
+            return
+        }
+        start(context, id, uri, keepPos, isProcessed)
     }
 
     /** Starts or jumps playback of [id] directly to [seekMs] (used by scrubbing and tap-to-seek). */
-    fun playFrom(context: Context, id: Long, uri: Uri, seekMs: Int) {
+    fun playFrom(context: Context, id: Long, uri: Uri, seekMs: Int, isProcessed: Boolean = false) {
         val target = seekMs.coerceAtLeast(0)
-        if (currentId == id && player != null) {
+        if (currentId == id && playingProcessed == isProcessed && player != null) {
             seekTo(id, target)
             if (!isPlaying) resume()
             return
         }
-        start(context, id, uri, target)
+        start(context, id, uri, target, isProcessed)
     }
 
-    private fun start(context: Context, id: Long, uri: Uri, initialPositionMs: Int) {
+    private fun start(
+        context: Context,
+        id: Long,
+        uri: Uri,
+        initialPositionMs: Int,
+        isProcessed: Boolean,
+    ) {
         release()
         try {
             val mp = MediaPlayer()
@@ -66,6 +85,7 @@ class PlayerController {
             if (safeSeek > 0) mp.seekTo(safeSeek)
             player = mp
             currentId = id
+            playingProcessed = isProcessed
             durationMs = safeDuration
             positionMs = safeSeek
             applySpeed(mp, playbackSpeed)
@@ -82,10 +102,11 @@ class PlayerController {
         positionMs = clamped
     }
 
-    fun skipBy(context: Context, id: Long, uri: Uri, deltaMs: Int) {
-        if (currentId != id) {
-            val target = deltaMs.coerceAtLeast(0)
-            start(context, id, uri, target)
+    fun skipBy(context: Context, id: Long, uri: Uri, deltaMs: Int, isProcessed: Boolean = false) {
+        if (currentId != id || playingProcessed != isProcessed) {
+            val base = if (currentId == id) positionMs else 0
+            val target = (base + deltaMs).coerceAtLeast(0)
+            start(context, id, uri, target, isProcessed)
             return
         }
         seekTo(id, positionMs + deltaMs)
@@ -130,6 +151,7 @@ class PlayerController {
         player?.release()
         player = null
         currentId = null
+        playingProcessed = false
         isPlaying = false
         positionMs = 0
         durationMs = 0

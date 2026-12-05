@@ -26,6 +26,7 @@ internal data class QueuedAiJob(
     val recordingId: Long,
     val mode: String,
     val force: Boolean = false,
+    val skipConditioning: Boolean = false,
 )
 
 /** Contiguous batch of queued jobs sharing the same worker mode and force flag, capped for WorkManager Data limits. */
@@ -33,6 +34,7 @@ internal data class QueuedAiJobBatch(
     val mode: String,
     val force: Boolean,
     val recordingIds: List<Long>,
+    val skipConditioning: Boolean = false,
 )
 
 /**
@@ -43,12 +45,12 @@ internal object QueuedAiJobCodec {
     fun encode(jobs: Collection<QueuedAiJob>): String {
         val arr = JSONArray()
         for (job in jobs) {
-            arr.put(
-                JSONObject()
-                    .put("id", job.recordingId)
-                    .put("m", job.mode)
-                    .put("f", job.force)
-            )
+            val obj = JSONObject()
+                .put("id", job.recordingId)
+                .put("m", job.mode)
+                .put("f", job.force)
+            if (job.skipConditioning) obj.put("sc", true)
+            arr.put(obj)
         }
         return arr.toString()
     }
@@ -65,7 +67,8 @@ internal object QueuedAiJobCodec {
                 val mode = obj.optString("m", CallProcessingWorker.MODE_PROCESS_SINGLE)
                     .ifBlank { CallProcessingWorker.MODE_PROCESS_SINGLE }
                 val force = obj.optBoolean("f", false)
-                out.add(QueuedAiJob(recordingId = id, mode = mode, force = force))
+                val skipConditioning = obj.optBoolean("sc", false)
+                out.add(QueuedAiJob(recordingId = id, mode = mode, force = force, skipConditioning = skipConditioning))
             }
             out
         }.getOrDefault(emptyList())
@@ -187,6 +190,7 @@ object AiPowerConstraint {
                 deduped[job.recordingId] = existing.copy(
                     mode = mergedMode,
                     force = existing.force || job.force,
+                    skipConditioning = job.skipConditioning,
                 )
             }
         }
@@ -200,7 +204,13 @@ object AiPowerConstraint {
         val batches = ArrayList<QueuedAiJobBatch>()
         for (job in ordered) {
             val last = batches.lastOrNull()
-            if (last != null && last.mode == job.mode && last.force == job.force && last.recordingIds.size < cap) {
+            if (
+                last != null &&
+                last.mode == job.mode &&
+                last.force == job.force &&
+                last.skipConditioning == job.skipConditioning &&
+                last.recordingIds.size < cap
+            ) {
                 batches[batches.lastIndex] = last.copy(recordingIds = last.recordingIds + job.recordingId)
             } else {
                 batches.add(
@@ -208,6 +218,7 @@ object AiPowerConstraint {
                         mode = job.mode,
                         force = job.force,
                         recordingIds = listOf(job.recordingId),
+                        skipConditioning = job.skipConditioning,
                     )
                 )
             }

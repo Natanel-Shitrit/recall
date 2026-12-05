@@ -101,13 +101,15 @@ Preserve these invariants unless the user explicitly asks to change them:
   ```bash
   ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
   ```
-- **On-device testing (use Release, not Debug!):** Always build and install the **release** APK for real-device testing because debug Compose/ART builds have significantly worse UI and runtime performance (and release builds also catch R8/ProGuard issues). Both `debug` and `release` share the same signing config in `app/build.gradle.kts`, so they install over each other seamlessly:
+- **On-device testing (use `fastRelease` for iteration, full `release` for final PR verification!):** Never test with `debug` because `isDebuggable = true` cripples ART/Compose performance. For fast local iteration (~15–25 s incremental builds at full ART/Compose speed, skipping 3-min R8), use `fastRelease`; run full R8 `release` + `lintDebug` before final PR verification. All build types share the same signing config in `app/build.gradle.kts`, so they install over each other seamlessly:
   ```bash
-  ./gradlew :app:assembleRelease
+  ./gradlew :app:assembleFastRelease   # fast non-debuggable iteration build (skips R8)
+  ./gradlew :app:assembleRelease       # full R8-minified release build (final verification)
   ```
 - **Output APKs:**
-  - Release (preferred for device testing): `app/build/outputs/apk/release/app-release.apk`
-  - Debug: `app/build/outputs/apk/debug/app-debug.apk`
+  - Fast iteration release: `app/build/outputs/apk/fastRelease/app-fastRelease.apk`
+  - Full release (R8): `app/build/outputs/apk/release/app-release.apk`
+  - Debug (transient `run-as` provisioning only): `app/build/outputs/apk/debug/app-debug.apk`
 
 ---
 
