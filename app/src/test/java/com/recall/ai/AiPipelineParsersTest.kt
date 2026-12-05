@@ -453,4 +453,61 @@ class AiPipelineParsersTest {
         assertTrue(assigned[0].text.contains("שלום"))
         assertTrue(assigned[1].text.contains("מחר"))
     }
+
+    @Test
+    fun wordLevelSpeakerAlignmentAppliesHysteresisAndSeparatesSpeakersExactly() {
+        // Parakeet-style SentencePiece tokens with exact per-token timestamps across 2 speakers.
+        val tokens = arrayOf("▁שלום", "▁דני", "▁מה", "▁נשמע?", "▁הכל", "▁מצוין", "▁תודה.")
+        val timestamps = floatArrayOf(0.5f, 0.9f, 1.4f, 1.8f, 3.0f, 3.5f, 4.1f)
+        val turns = listOf(
+            DiarizationTurn(0L, 2_300L, speaker = 0),
+            DiarizationTurn(2_600L, 5_000L, speaker = 1),
+        )
+        val segs = SherpaTokenSegmenter.toSpeakerAttributedSegments(
+            fullText = "שלום דני מה נשמע? הכל מצוין תודה.",
+            tokens = tokens,
+            timestampsSec = timestamps,
+            diarizationTurns = turns,
+        )
+        assertEquals(2, segs.size)
+        assertEquals(0, segs[0].speaker)
+        assertEquals("שלום דני מה נשמע?", segs[0].text)
+        assertEquals(500L, segs[0].startMs)
+        assertEquals(1, segs[1].speaker)
+        assertEquals("הכל מצוין תודה.", segs[1].text)
+        assertEquals(3_000L, segs[1].startMs)
+    }
+
+    @Test
+    fun repetitionLoopStripperAndOverlapMergerCleanUpTranscriptArtifacts() {
+        assertEquals(
+            "שלום דני תודה רבה נתראה מחר",
+            TranscriptPostProcessor.stripRepetitionLoops("שלום דני תודה רבה תודה רבה תודה רבה תודה רבה נתראה מחר"),
+        )
+        assertEquals(
+            "אני חושב שניפגש מחר בשעה עשר בבוקר במשרד",
+            TranscriptPostProcessor.mergeOverlappingText(
+                "אני חושב שניפגש מחר בשעה עשר",
+                "מחר בשעה עשר בבוקר במשרד",
+            ),
+        )
+    }
+
+    @Test
+    fun vadWindowBuilderSkipsDeadAirAndOverlapsLongMonologues() {
+        val sr = 16_000
+        val samples = FloatArray(40 * sr) { 0.2f }
+        // 5s ringtone/silence at start, then 26s unbroken speech monologue -> should skip 0..5s and emit 2 overlapped windows.
+        val windows = VadWindowBuilder.buildWindows(
+            speechSpansMs = listOf(5_000L to 31_000L),
+            samples = samples,
+            sampleRate = sr,
+            maxWindowSec = 22,
+            overlapOnLongMonologueMs = 2_000L,
+        )
+        assertEquals(2, windows.size)
+        assertTrue("Expected ringtone/silence before 5s skipped, got ${windows[0].startMs}", windows[0].startMs >= 4_800L)
+        assertTrue("Expected overlap between long monologue windows", windows[1].startMs < windows[0].endMs)
+        assertTrue(windows[1].endMs >= 31_000L)
+    }
 }

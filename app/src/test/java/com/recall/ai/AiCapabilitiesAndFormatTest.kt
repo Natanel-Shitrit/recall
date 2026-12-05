@@ -153,6 +153,20 @@ class AiCapabilitiesAndFormatTest {
                 rootPath = "/data/models/stt_whisper-base",
             )
         )
+        assertEquals(
+            128,
+            ModelFormatDetector.detectParakeetFeatureDim(
+                encoderPath = "/data/models/stt_parakeet_he_int8/encoder.int8.onnx",
+                rootPath = "/data/models/stt_parakeet_he_int8",
+            )
+        )
+        assertEquals(
+            80,
+            ModelFormatDetector.detectParakeetFeatureDim(
+                encoderPath = "/data/models/stt_parakeet_110m/encoder.int8.onnx",
+                rootPath = "/data/models/stt_parakeet_110m",
+            )
+        )
     }
 
     @Test

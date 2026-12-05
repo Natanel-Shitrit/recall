@@ -118,6 +118,228 @@ object SherpaTokenSegmenter {
         flush(lastTokenMs + 400L)
         return segments.ifEmpty { listOf(TranscriptSegment(cleanFull, 0L, 0L)) }
     }
+
+    /**
+     * Word-level speaker alignment for token-timestamped ASR outputs (e.g. Hebrew Parakeet TDT 0.6B
+     * or cross-attention Whisper). Reconstructs words with exact timestamps, tags each word with the
+     * active [DiarizationTurn] at its midpoint, applies 1-word mid-sentence hysteresis so boundary
+     * jitter never splits a phrase, and groups consecutive same-speaker words into clean bubbles.
+     */
+    fun toSpeakerAttributedSegments(
+        fullText: String,
+        tokens: Array<String>,
+        timestampsSec: FloatArray,
+        diarizationTurns: List<DiarizationTurn>,
+        windowOffsetMs: Long = 0L,
+        maxSegmentMs: Long = 8_000L,
+        pauseSplitMs: Long = 1_200L,
+    ): List<TranscriptSegment> {
+        if (diarizationTurns.isEmpty()) {
+            return toSegments(fullText, tokens, timestampsSec, maxSegmentMs, pauseSplitMs).map { seg ->
+                seg.copy(startMs = windowOffsetMs + seg.startMs, endMs = windowOffsetMs + seg.endMs)
+            }
+        }
+        val cleanFull = fullText.replace(Regex("""\s+"""), " ").trim()
+        if (cleanFull.isEmpty()) return emptyList()
+        if (tokens.isEmpty() || timestampsSec.isEmpty()) {
+            val base = listOf(TranscriptSegment(cleanFull, windowOffsetMs, windowOffsetMs))
+            return DiarizationTurnMerger.assignSpeakersToSegments(base, diarizationTurns)
+        }
+
+        // Step 1: Reconstruct words with exact [startMs, endMs] from SentencePiece tokens.
+        val count = minOf(tokens.size, timestampsSec.size)
+        data class TimedWord(val text: String, val startMs: Long, val endMs: Long, var speaker: Int)
+        val words = ArrayList<TimedWord>()
+        val sb = StringBuilder()
+        var wordStartMs = -1L
+        var wordLastMs = 0L
+
+        fun flushWord(endMs: Long) {
+            val w = sb.toString().trim()
+            if (w.isNotEmpty()) {
+                val s = (windowOffsetMs + wordStartMs.coerceAtLeast(0L))
+                val e = (windowOffsetMs + endMs.coerceAtLeast(wordStartMs.coerceAtLeast(0L)))
+                words += TimedWord(w, s, e, speaker = -1)
+            }
+            sb.clear()
+            wordStartMs = -1L
+        }
+
+        for (i in 0 until count) {
+            val raw = tokens[i]
+            val tokMs = (timestampsSec[i] * 1000f).toLong().coerceAtLeast(0L)
+            val startsNewWord = raw.startsWith('\u2581') || raw.startsWith(' ')
+            if (startsNewWord && sb.isNotEmpty()) {
+                flushWord(tokMs.coerceAtLeast(wordLastMs + 80L))
+            }
+            val piece = raw.replace('\u2581', ' ').trimStart()
+            if (piece.isEmpty()) continue
+            if (wordStartMs < 0L) wordStartMs = tokMs
+            sb.append(piece)
+            wordLastMs = tokMs
+        }
+        flushWord(wordLastMs + 250L)
+        if (words.isEmpty()) {
+            val base = listOf(TranscriptSegment(cleanFull, windowOffsetMs, windowOffsetMs))
+            return DiarizationTurnMerger.assignSpeakersToSegments(base, diarizationTurns)
+        }
+
+        // Step 2: Assign speaker to each word via diarization turn covering its midpoint.
+        val sortedTurns = diarizationTurns.filter { it.endMs > it.startMs }.sortedBy { it.startMs }
+        val speakerMap = LinkedHashMap<Int, Int>()
+        for (w in words) {
+            val mid = (w.startMs + w.endMs) / 2L
+            val rawSp = sortedTurns.firstOrNull { mid in it.startMs..it.endMs }?.speaker
+                ?: sortedTurns.minByOrNull { t ->
+                    when {
+                        mid < t.startMs -> t.startMs - mid
+                        mid > t.endMs -> mid - t.endMs
+                        else -> 0L
+                    }
+                }?.speaker
+                ?: 0
+            w.speaker = speakerMap.getOrPut(rawSp) { speakerMap.size }
+        }
+
+        // Step 3: 1-word mid-sentence hysteresis (avoid a single boundary word flipping speakers).
+        for (i in 1 until words.size - 1) {
+            val prev = words[i - 1]
+            val cur = words[i]
+            val next = words[i + 1]
+            if (prev.speaker == next.speaker && cur.speaker != prev.speaker) {
+                val prevEndedSentence = prev.text.lastOrNull() in SENTENCE_END
+                val gapBefore = cur.startMs - prev.endMs
+                val gapAfter = next.startMs - cur.endMs
+                if (!prevEndedSentence && gapBefore < 350L && gapAfter < 350L) {
+                    cur.speaker = prev.speaker
+                }
+            }
+        }
+
+        // Step 4: Group consecutive same-speaker words into clean sentence/phrase segments.
+        val segments = ArrayList<TranscriptSegment>()
+        val segText = StringBuilder()
+        var segStart = words[0].startMs
+        var segEnd = words[0].endMs
+        var segSpeaker = words[0].speaker
+
+        fun flushSeg() {
+            val t = segText.toString().replace(Regex("""\s+"""), " ").trim()
+            if (t.isNotEmpty()) {
+                segments += TranscriptSegment(
+                    text = t,
+                    startMs = segStart,
+                    endMs = segEnd.coerceAtLeast(segStart),
+                    speaker = segSpeaker,
+                )
+            }
+            segText.clear()
+        }
+
+        for (i in words.indices) {
+            val w = words[i]
+            val speakerChanged = segText.isNotEmpty() && w.speaker != segSpeaker
+            val longPause = segText.isNotEmpty() && (w.startMs - segEnd >= pauseSplitMs)
+            val hitDuration = segText.isNotEmpty() && (w.startMs - segStart >= maxSegmentMs)
+            if (speakerChanged || longPause || hitDuration) {
+                flushSeg()
+                segStart = w.startMs
+                segSpeaker = w.speaker
+            }
+            if (segText.isNotEmpty()) segText.append(' ')
+            segText.append(w.text)
+            segEnd = w.endMs
+            if (w.text.lastOrNull() in SENTENCE_END) {
+                flushSeg()
+                if (i + 1 < words.size) {
+                    segStart = words[i + 1].startMs
+                    segSpeaker = words[i + 1].speaker
+                }
+            }
+        }
+        flushSeg()
+        return segments
+    }
+}
+
+/**
+ * Pure-Kotlin post-processing helpers for transcripts:
+ * - [stripRepetitionLoops]: collapses Whisper hallucination loops (>= 3 consecutive identical 1..6-word n-grams).
+ * - [mergeOverlappingText]: deduplicates boundary words when a long unbroken monologue is decoded with overlap.
+ */
+object TranscriptPostProcessor {
+    fun stripRepetitionLoops(text: String): String {
+        val clean = text.replace(Regex("""\s+"""), " ").trim()
+        if (clean.isEmpty()) return ""
+        val words = clean.split(' ').toMutableList()
+        if (words.size < 3) return clean
+
+        var changed = true
+        while (changed) {
+            changed = false
+            outer@ for (n in 1..6) {
+                if (words.size < n * 3) continue
+                var i = 0
+                while (i + n * 3 <= words.size) {
+                    var repeats = 1
+                    while (i + (repeats + 1) * n <= words.size && slicesEqual(words, i, i + repeats * n, n)) {
+                        repeats++
+                    }
+                    if (repeats >= 3) {
+                        // Keep a single occurrence of the repeated phrase and remove the hallucinated copies.
+                        val removeStart = i + n
+                        val removeEnd = i + repeats * n
+                        words.subList(removeStart, removeEnd).clear()
+                        changed = true
+                        break@outer
+                    }
+                    i++
+                }
+            }
+        }
+        return words.joinToString(" ").trim()
+    }
+
+    /**
+     * Merges [nextText] onto [prevText] when decoded from overlapping audio windows, stripping up
+     * to 12 overlapping boundary words via case/punctuation-insensitive suffix-prefix matching.
+     */
+    fun mergeOverlappingText(prevText: String, nextText: String): String {
+        val a = prevText.trim()
+        val b = nextText.trim()
+        if (a.isEmpty()) return b
+        if (b.isEmpty()) return a
+
+        val aWords = a.split(Regex("""\s+"""))
+        val bWords = b.split(Regex("""\s+"""))
+        val maxOverlap = minOf(12, aWords.size, bWords.size)
+        for (len in maxOverlap downTo 1) {
+            var match = true
+            for (k in 0 until len) {
+                val wa = normalizeWord(aWords[aWords.size - len + k])
+                val wb = normalizeWord(bWords[k])
+                if (wa.isEmpty() || wa != wb) {
+                    match = false
+                    break
+                }
+            }
+            if (match) {
+                val tail = bWords.drop(len).joinToString(" ")
+                return if (tail.isEmpty()) a else "$a $tail"
+            }
+        }
+        return "$a $b"
+    }
+
+    private fun slicesEqual(words: List<String>, aStart: Int, bStart: Int, len: Int): Boolean {
+        for (k in 0 until len) {
+            if (normalizeWord(words[aStart + k]) != normalizeWord(words[bStart + k])) return false
+        }
+        return true
+    }
+
+    private fun normalizeWord(word: String): String =
+        word.trim('.', ',', '?', '!', ':', ';', '"', '\'', '(', ')', '-', '–', '—').lowercase()
 }
 
 /**
@@ -220,6 +442,89 @@ data class DiarizationTurn(
     val speaker: Int,
     val confidence: Float = 1.0f,
 )
+
+/**
+ * Groups neural Silero VAD speech intervals (`Pair(startMs, endMs)`) into clean ASR decoding
+ * windows, stripping ringtones/dial tones/dead air before STT. Uses a gentle overlap ONLY if a
+ * single unbroken speech segment exceeds [maxWindowSec].
+ */
+object VadWindowBuilder {
+    fun buildWindows(
+        speechSpansMs: List<Pair<Long, Long>>,
+        samples: FloatArray,
+        sampleRate: Int = PcmResampler.TARGET_SAMPLE_RATE,
+        minWindowSec: Int = 14,
+        maxWindowSec: Int = 22,
+        longSilenceBreakMs: Long = 2_000L,
+        padMs: Long = 140L,
+        overlapOnLongMonologueMs: Long = 2_000L,
+    ): List<AudioWindow> {
+        if (speechSpansMs.isEmpty() || samples.isEmpty() || sampleRate <= 0) return emptyList()
+        val totalMs = (samples.size.toLong() * 1000L) / sampleRate
+        val sorted = speechSpansMs
+            .mapNotNull { (s, e) ->
+                val cs = s.coerceIn(0L, totalMs)
+                val ce = e.coerceIn(cs, totalMs)
+                if (ce - cs >= 150L) cs to ce else null
+            }
+            .sortedBy { it.first }
+        if (sorted.isEmpty()) return emptyList()
+
+        val minWinMs = minWindowSec * 1000L
+        val maxWinMs = maxWindowSec * 1000L
+        val grouped = ArrayList<Pair<Long, Long>>()
+        var curStart = sorted[0].first
+        var curEnd = sorted[0].second
+
+        for (i in 1 until sorted.size) {
+            val (s, e) = sorted[i]
+            val gap = s - curEnd
+            val proposed = maxOf(curEnd, e) - curStart
+            val currentSpan = curEnd - curStart
+            if (proposed > maxWinMs || (gap >= longSilenceBreakMs && currentSpan >= 4_000L) || (currentSpan >= minWinMs && gap >= 450L)) {
+                grouped += curStart to curEnd
+                curStart = s
+                curEnd = e
+            } else {
+                curEnd = maxOf(curEnd, e)
+            }
+        }
+        grouped += curStart to curEnd
+
+        val windows = ArrayList<AudioWindow>(grouped.size)
+        for (i in grouped.indices) {
+            val (gStart, gEnd) = grouped[i]
+            val prevEnd = if (i > 0) grouped[i - 1].second else 0L
+            val nextStart = if (i + 1 < grouped.size) grouped[i + 1].first else totalMs
+
+            val paddedStart = maxOf(0L, gStart - padMs, if (i > 0) (prevEnd + gStart) / 2L else 0L).coerceAtMost(gStart)
+            val paddedEnd = minOf(totalMs, gEnd + padMs, if (i + 1 < grouped.size) (gEnd + nextStart) / 2L else totalMs).coerceAtLeast(gEnd)
+
+            if (paddedEnd - paddedStart <= maxWinMs) {
+                val s0 = ((paddedStart * sampleRate) / 1000L).toInt().coerceIn(0, samples.size)
+                val s1 = ((paddedEnd * sampleRate) / 1000L).toInt().coerceIn(s0, samples.size)
+                if (s1 > s0) {
+                    windows += AudioWindow(s0, s1, paddedStart, paddedEnd, speaker = null)
+                }
+            } else {
+                // Unbroken monologue longer than maxWinMs: slice with gentle overlap so boundary words aren't lost.
+                val stepMs = (maxWinMs - overlapOnLongMonologueMs).coerceAtLeast(maxWinMs / 2L)
+                var pos = paddedStart
+                while (pos < paddedEnd) {
+                    val end = minOf(paddedEnd, pos + maxWinMs)
+                    val s0 = ((pos * sampleRate) / 1000L).toInt().coerceIn(0, samples.size)
+                    val s1 = ((end * sampleRate) / 1000L).toInt().coerceIn(s0, samples.size)
+                    if (s1 > s0) {
+                        windows += AudioWindow(s0, s1, pos, end, speaker = null)
+                    }
+                    if (end >= paddedEnd) break
+                    pos += stepMs
+                }
+            }
+        }
+        return windows
+    }
+}
 
 /**
  * Splits long 16 kHz mono float audio into pause-aligned windows under Whisper's 30 s encoder limit,

@@ -180,6 +180,20 @@ object ModelFormatDetector {
     }
 
     /**
+     * Detects the expected mel-filterbank dimension for a Parakeet / NeMo transducer ONNX encoder:
+     * Parakeet TDT 0.6B v2 / v3 (including Hebrew `voice-parakeet-he`) use `128` mel bins, whereas
+     * older 110M NeMo FastConformer models use `80`.
+     */
+    fun detectParakeetFeatureDim(encoderPath: String, rootPath: String = ""): Int {
+        val combined = "$rootPath/$encoderPath".lowercase()
+        if (combined.contains("110m")) return 80
+        if (combined.contains("parakeet") || combined.contains("0.6b") || combined.contains("tdt")) {
+            return 128
+        }
+        return 80
+    }
+
+    /**
      * Detects the expected mel-filterbank dimension for a Whisper ONNX encoder:
      * Whisper `large-v3` and `large-v3-turbo` require `128` mel bins, whereas older Whisper sizes
      * (`tiny`, `base`, `small`, `medium`, `large-v1/v2`) use `80`.
