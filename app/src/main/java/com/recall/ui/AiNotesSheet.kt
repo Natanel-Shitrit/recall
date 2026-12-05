@@ -608,7 +608,14 @@ private fun SpeakerTurnBubble(
                     .padding(horizontal = 13.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // Header pill: Speaker N · MM:SS (tap to jump to turn start)
+                // Header pill: Speaker N · MM:SS + optional overlap badge (tap to jump to turn start)
+                val overlapIds = remember(group.segments) {
+                    group.segments
+                        .flatMap { it.overlapSpeakers }
+                        .filter { it != group.speaker }
+                        .distinct()
+                        .sorted()
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -625,6 +632,20 @@ private fun SpeakerTurnBubble(
                             color = badgeFg,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                         )
+                    }
+                    if (overlapIds.isNotEmpty()) {
+                        val overlapText = overlapIds.joinToString(", ") { "Speaker ${it + 1}" }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                        ) {
+                            Text(
+                                text = "+ $overlapText talking over",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
                     }
                     Text(
                         text = RecordingsListBuilder.formatDurationFast(group.startMs),

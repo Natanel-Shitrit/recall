@@ -243,8 +243,13 @@ object SherpaTokenSegmenter {
         }
 
         // Step 2: Assign speaker to each word via diarization turn covering its midpoint.
+        // Build speakerMap from global sortedTurns order (NOT per-window word order!) so speaker IDs
+        // never flip between Window 1 and Window 2 when a different speaker starts the next window.
         val sortedTurns = diarizationTurns.filter { it.endMs > it.startMs }.sortedBy { it.startMs }
         val speakerMap = LinkedHashMap<Int, Int>()
+        for (t in sortedTurns) {
+            speakerMap.getOrPut(t.speaker) { speakerMap.size }
+        }
         for (w in words) {
             val mid = (w.startMs + w.endMs) / 2L
             val rawSp = sortedTurns.firstOrNull { mid in it.startMs..it.endMs }?.speaker
@@ -274,21 +279,43 @@ object SherpaTokenSegmenter {
             }
         }
 
-        // Step 4: Group consecutive same-speaker words into clean sentence/phrase segments.
+        // Step 4: Group consecutive same-speaker words into clean sentence/phrase segments,
+        // and detect simultaneous overlapping speakers from powerset diarization turns.
         val segments = ArrayList<TranscriptSegment>()
         val segText = StringBuilder()
         var segStart = words[0].startMs
         var segEnd = words[0].endMs
         var segSpeaker = words[0].speaker
 
+        fun findOverlapSpeakers(startMs: Long, endMs: Long, primarySpeaker: Int): List<Int> {
+            val safeEnd = endMs.coerceAtLeast(startMs + 1L)
+            val overlapDur = HashMap<Int, Long>()
+            for (t in sortedTurns) {
+                if (t.endMs <= startMs) continue
+                if (t.startMs >= safeEnd) break
+                val mapped = speakerMap[t.speaker] ?: continue
+                if (mapped == primarySpeaker) continue
+                val ov = minOf(safeEnd, t.endMs) - maxOf(startMs, t.startMs)
+                if (ov > 0L) {
+                    overlapDur[mapped] = (overlapDur[mapped] ?: 0L) + ov
+                }
+            }
+            return overlapDur.entries
+                .filter { it.value >= 350L }
+                .sortedByDescending { it.value }
+                .map { it.key }
+        }
+
         fun flushSeg() {
             val t = segText.toString().replace(Regex("""\s+"""), " ").trim()
             if (t.isNotEmpty()) {
+                val finalEnd = segEnd.coerceAtLeast(segStart)
                 segments += TranscriptSegment(
                     text = t,
                     startMs = segStart,
-                    endMs = segEnd.coerceAtLeast(segStart),
+                    endMs = finalEnd,
                     speaker = segSpeaker,
+                    overlapSpeakers = findOverlapSpeakers(segStart, finalEnd, segSpeaker),
                 )
             }
             segText.clear()
@@ -582,6 +609,106 @@ object VadWindowBuilder {
         }
         return windows
     }
+
+    /**
+     * Builds coverage-safe STT windows from the **union** of Silero VAD spans, diarization turns,
+     * and a low-threshold residual energy scan (`energyRmsThreshold = 0.0010f`).
+     *
+     * This guarantees that neither a missed quiet speaker nor a quiet/short trailing phrase at the
+     * end of a call is EVER excluded from transcription just because diarization or VAD missed it,
+     * while still skipping long dead-air/ringtone stretches and snapping cuts near speaker pauses.
+     */
+    fun buildCoverageSafeWindows(
+        vadSpansMs: List<Pair<Long, Long>>,
+        diarizationTurns: List<DiarizationTurn>,
+        samples: FloatArray,
+        sampleRate: Int = PcmResampler.TARGET_SAMPLE_RATE,
+        minWindowSec: Int = 10,
+        maxWindowSec: Int = 16,
+        padMs: Long = 220L,
+        overlapOnLongMonologueMs: Long = 2_000L,
+        energyRmsThreshold: Float = 0.0010f,
+    ): List<AudioWindow> {
+        if (samples.isEmpty() || sampleRate <= 0) return emptyList()
+        val totalMs = (samples.size.toLong() * 1000L) / sampleRate
+        if (totalMs <= 0L) return emptyList()
+
+        // 1. Collect all candidate active spans: Silero VAD U diarization turns U residual energy frames.
+        val raw = ArrayList<Pair<Long, Long>>(vadSpansMs.size + diarizationTurns.size + 16)
+        for ((s, e) in vadSpansMs) {
+            val cs = s.coerceIn(0L, totalMs)
+            val ce = e.coerceIn(cs, totalMs)
+            if (ce > cs) raw += cs to ce
+        }
+        for (t in diarizationTurns) {
+            val cs = t.startMs.coerceIn(0L, totalMs)
+            val ce = t.endMs.coerceIn(cs, totalMs)
+            if (ce > cs) raw += cs to ce
+        }
+
+        // Low-threshold 200 ms RMS scan rescues quiet voices & trailing call endings missed by both VAD & diarization.
+        val frameSamples = (sampleRate / 5).coerceAtLeast(1) // 200 ms
+        var runStartMs = -1L
+        var pos = 0
+        while (pos < samples.size) {
+            val end = minOf(samples.size, pos + frameSamples)
+            var sumSq = 0.0
+            var i = pos
+            var n = 0
+            while (i < end) {
+                val v = samples[i].toDouble()
+                sumSq += v * v
+                n++
+                i += 4
+            }
+            val rms = kotlin.math.sqrt(sumSq / n.coerceAtLeast(1))
+            val fStartMs = (pos.toLong() * 1000L) / sampleRate
+            val fEndMs = (end.toLong() * 1000L) / sampleRate
+            if (rms >= energyRmsThreshold.toDouble()) {
+                if (runStartMs < 0L) runStartMs = fStartMs
+            } else if (runStartMs >= 0L) {
+                raw += runStartMs to fStartMs
+                runStartMs = -1L
+            }
+            if (end >= samples.size && runStartMs >= 0L) {
+                raw += runStartMs to fEndMs
+            }
+            pos = end
+        }
+
+        if (raw.isEmpty()) {
+            return AudioWindowSplitter.split(
+                samples = samples,
+                sampleRate = sampleRate,
+                minWindowSec = minWindowSec,
+                maxWindowSec = maxWindowSec,
+                silenceRmsThreshold = 0.0005f,
+            )
+        }
+
+        // 2. Merge overlapping or tightly adjacent spans (gap <= 350 ms).
+        raw.sortBy { it.first }
+        val merged = ArrayList<Pair<Long, Long>>(raw.size)
+        for (span in raw) {
+            val prev = merged.lastOrNull()
+            if (prev != null && span.first <= prev.second + 350L) {
+                merged[merged.lastIndex] = prev.first to maxOf(prev.second, span.second)
+            } else {
+                merged += span
+            }
+        }
+
+        return buildWindows(
+            speechSpansMs = merged,
+            samples = samples,
+            sampleRate = sampleRate,
+            minWindowSec = minWindowSec,
+            maxWindowSec = maxWindowSec,
+            longSilenceBreakMs = 1_800L,
+            padMs = padMs,
+            overlapOnLongMonologueMs = overlapOnLongMonologueMs,
+        )
+    }
 }
 
 /**
@@ -594,7 +721,7 @@ object AudioWindowSplitter {
         sampleRate: Int = PcmResampler.TARGET_SAMPLE_RATE,
         minWindowSec: Int = 22,
         maxWindowSec: Int = 29,
-        silenceRmsThreshold: Float = 0.002f,
+        silenceRmsThreshold: Float = 0.0008f,
     ): List<AudioWindow> = splitRange(
         samples = samples,
         rangeStart = 0,
@@ -613,7 +740,7 @@ object AudioWindowSplitter {
         sampleRate: Int = PcmResampler.TARGET_SAMPLE_RATE,
         minWindowSec: Int = 18,
         maxWindowSec: Int = 28,
-        silenceRmsThreshold: Float = 0.002f,
+        silenceRmsThreshold: Float = 0.0008f,
         speaker: Int? = null,
     ): List<AudioWindow> {
         val startBound = rangeStart.coerceIn(0, samples.size)
@@ -1287,7 +1414,11 @@ object DiarizationTurnMerger {
             }
             val bestRaw = overlapBySpeaker.maxByOrNull { it.value }?.key
             val mapped = bestRaw?.let { raw -> speakerMap.getOrPut(raw) { speakerMap.size } }
-            out += seg.copy(speaker = mapped)
+            val simultaneousOthers = overlapBySpeaker.entries
+                .filter { (raw, dur) -> raw != bestRaw && dur >= 350L }
+                .sortedByDescending { it.value }
+                .map { (raw, _) -> speakerMap.getOrPut(raw) { speakerMap.size } }
+            out += seg.copy(speaker = mapped, overlapSpeakers = simultaneousOthers)
         }
         return out
     }

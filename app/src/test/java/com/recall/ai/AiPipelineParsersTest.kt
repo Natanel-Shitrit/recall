@@ -538,4 +538,80 @@ class AiPipelineParsersTest {
         assertEquals("כן תודה", segs[1].text)
         assertEquals(3_200L, segs[1].startMs)
     }
+
+    @Test
+    fun quietVoiceConditionerBoostsSoftCallerWithoutBoostingDigitalSilence() {
+        val sr = 16_000
+        val samples = FloatArray(sr * 3)
+        // 0..1s: loud near-end voice (~0.45 peak), 1..2s: quiet far-end voice (~0.008 peak, ~-42 dBFS), 2..3s: digital silence
+        for (i in 0 until sr) {
+            samples[i] = (0.45 * kotlin.math.sin(2.0 * Math.PI * 300.0 * i / sr)).toFloat()
+        }
+        for (i in sr until 2 * sr) {
+            samples[i] = (0.008 * kotlin.math.sin(2.0 * Math.PI * 300.0 * i / sr)).toFloat()
+        }
+        val beforeQuietRms = rms(samples, sr + sr / 4, 2 * sr)
+        TelephonyAudioConditioner(sr).processInPlace(samples)
+        val afterQuietRms = rms(samples, sr + sr / 4, 2 * sr)
+        val afterSilenceRms = rms(samples, 2 * sr + sr / 4, 3 * sr)
+
+        assertTrue("Quiet voice should be boosted substantially (before=$beforeQuietRms, after=$afterQuietRms)", afterQuietRms > beforeQuietRms * 3.5)
+        assertTrue("Digital silence must remain silent (after=$afterSilenceRms)", afterSilenceRms < 1e-4)
+    }
+
+    @Test
+    fun coverageSafeWindowsRescueQuietMiddleVoiceAndCallEndingMissedByVadAndDiarization() {
+        val sr = 16_000
+        val samples = FloatArray(sr * 20)
+        // Speech across 0..5s (detected), quiet speech at 8..11s (missed by VAD & diar), trailing speech at 16..19.5s (missed!)
+        fun fillTone(startSec: Double, endSec: Double, amp: Float) {
+            val s0 = (startSec * sr).toInt()
+            val s1 = (endSec * sr).toInt()
+            for (i in s0 until s1) {
+                samples[i] = (amp * kotlin.math.sin(2.0 * Math.PI * 350.0 * i / sr)).toFloat()
+            }
+        }
+        fillTone(0.5, 5.0, 0.25f)
+        fillTone(8.0, 11.0, 0.015f)
+        fillTone(16.0, 19.5, 0.02f)
+
+        val windows = VadWindowBuilder.buildCoverageSafeWindows(
+            vadSpansMs = listOf(500L to 5_000L),
+            diarizationTurns = listOf(DiarizationTurn(500L, 5_000L, speaker = 0)),
+            samples = samples,
+            sampleRate = sr,
+            minWindowSec = 10,
+            maxWindowSec = 16,
+        )
+        assertTrue("Quiet middle speech 8..11s must be covered by a window", windows.any { it.startMs <= 8_200L && it.endMs >= 10_800L })
+        assertTrue("Trailing call ending 16..19.5s must be covered by a window", windows.any { it.endMs >= 19_300L })
+    }
+
+    @Test
+    fun tokenSegmenterPreservesGlobalSpeakerIdsAcrossWindowsAndDetectsOverlap() {
+        // Global turns: Speaker 0 speaks first (0..3s), Speaker 1 speaks second (5..10s), Speaker 0 overlaps (7..9s).
+        val globalTurns = listOf(
+            DiarizationTurn(startMs = 0L, endMs = 3_000L, speaker = 0),
+            DiarizationTurn(startMs = 5_000L, endMs = 10_000L, speaker = 1),
+            DiarizationTurn(startMs = 7_000L, endMs = 9_000L, speaker = 0),
+        )
+        // Window 2 starts at 6s where Speaker 1 speaks first — must STILL stay Speaker 1 (not flipped to 0!)
+        // and must mark Speaker 0 as overlapping during 7..9s.
+        val segs = SherpaTokenSegmenter.toSpeakerAttributedSegments(
+            fullText = "בסדר גמור נדבר מחר",
+            tokens = arrayOf(" בסדר", " גמור", " נדבר", " מחר"),
+            timestampsSec = floatArrayOf(0.2f, 0.5f, 1.4f, 2.2f),
+            durationsSec = floatArrayOf(0.25f, 0.30f, 0.60f, 0.60f),
+            diarizationTurns = globalTurns,
+            windowOffsetMs = 6_000L,
+        )
+        assertEquals(1, segs.first().speaker)
+        assertTrue("Expected Speaker 0 detected as overlapping", segs.any { 0 in it.overlapSpeakers })
+    }
+
+    private fun rms(samples: FloatArray, start: Int, end: Int): Double {
+        var sumSq = 0.0
+        for (i in start until end) sumSq += samples[i].toDouble() * samples[i].toDouble()
+        return kotlin.math.sqrt(sumSq / (end - start).coerceAtLeast(1))
+    }
 }

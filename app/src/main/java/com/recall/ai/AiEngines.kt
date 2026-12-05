@@ -188,11 +188,12 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
             val config = VadModelConfig(
                 sileroVadModelConfig = SileroVadModelConfig(
                     model = "silero_vad.onnx",
-                    threshold = 0.45f,
-                    minSilenceDuration = 0.35f,
-                    minSpeechDuration = 0.25f,
+                    // Sensitive threshold (0.28) catches quiet far-end voices and soft trailing goodbyes.
+                    threshold = 0.28f,
+                    minSilenceDuration = 0.40f,
+                    minSpeechDuration = 0.15f,
                     windowSize = winSize,
-                    maxSpeechDuration = 22.0f,
+                    maxSpeechDuration = 16.0f,
                 ),
                 sampleRate = sr,
                 numThreads = 1,
@@ -420,15 +421,14 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
         } else {
             emptyList()
         }
-        val windows = if (vadSpans.isNotEmpty()) {
-            VadWindowBuilder.buildWindows(
-                speechSpansMs = vadSpans,
-                samples = samples,
-                sampleRate = PcmResampler.TARGET_SAMPLE_RATE,
-                minWindowSec = 35,
-                maxWindowSec = 55,
-            )
-        } else {
+        val windows = VadWindowBuilder.buildCoverageSafeWindows(
+            vadSpansMs = vadSpans,
+            diarizationTurns = rawTurns,
+            samples = samples,
+            sampleRate = PcmResampler.TARGET_SAMPLE_RATE,
+            minWindowSec = 35,
+            maxWindowSec = 55,
+        ).ifEmpty {
             listOf(
                 AudioWindow(
                     startSample = 0,
@@ -522,6 +522,7 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
     ): TranscriptOutput {
         val langArg = languageCode.takeUnless { it.isBlank() || it == "auto" }.orEmpty()
         val samples = AudioWavDecoder.readWavAsFloatArray(wavFile)
+        val audioStats = AudioLevelSummary.measure(samples)
         val vadSpans = runSileroVad(samples)
         val rawTurns = if (diarization != null) {
             onProgress("Separating speakers…", 0.08f)
@@ -530,33 +531,32 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
             emptyList()
         }
 
-        // Prefer speaker-boundary-aligned 14–22 s super-windows when diarized, otherwise Silero VAD
-        // speech windows (stripping ringtones/dead air), falling back to RMS pause-aligned splitting.
-        val windows = when {
-            rawTurns.isNotEmpty() -> DiarizationTurnMerger.buildSuperWindows(
-                turns = rawTurns,
-                samples = samples,
-                sampleRate = PcmResampler.TARGET_SAMPLE_RATE,
-                minWindowSec = 14,
-                maxWindowSec = 22,
-            )
-            vadSpans.isNotEmpty() -> VadWindowBuilder.buildWindows(
-                speechSpansMs = vadSpans,
-                samples = samples,
-                sampleRate = PcmResampler.TARGET_SAMPLE_RATE,
-                minWindowSec = 14,
-                maxWindowSec = 22,
-            )
-            else -> emptyList()
-        }.ifEmpty {
+        // Build coverage-safe 10–16 s windows from the UNION of Silero VAD, diarization turns, and
+        // a low-threshold RMS scan so quiet speakers and trailing call endings are NEVER dropped,
+        // while keeping each window well below sherpa-onnx's n_text_ctx/2 (224-token) Hebrew ceiling.
+        val windows = VadWindowBuilder.buildCoverageSafeWindows(
+            vadSpansMs = vadSpans,
+            diarizationTurns = rawTurns,
+            samples = samples,
+            sampleRate = PcmResampler.TARGET_SAMPLE_RATE,
+            minWindowSec = 10,
+            maxWindowSec = 16,
+        ).ifEmpty {
             AudioWindowSplitter.split(
                 samples = samples,
                 sampleRate = PcmResampler.TARGET_SAMPLE_RATE,
-                minWindowSec = 16,
-                maxWindowSec = 24,
+                minWindowSec = 10,
+                maxWindowSec = 16,
+                silenceRmsThreshold = 0.0005f,
             )
         }
         val featureDim = ModelFormatDetector.detectWhisperFeatureDim(model.encoderPath, model.rootPath)
+        val vadLastMs = vadSpans.maxOfOrNull { it.second } ?: 0L
+        val diarLastMs = rawTurns.maxOfOrNull { it.endMs } ?: 0L
+        val winLastMs = windows.maxOfOrNull { it.endMs } ?: 0L
+        DiagLog.log(
+            "ai: audio stats (durMs=${audioStats.durationMs}, dB=${audioStats.p10Db}/${audioStats.p50Db}/${audioStats.p90Db}, active=${audioStats.activeFramePercent}%, vadEndMs=$vadLastMs, diarEndMs=$diarLastMs, winEndMs=$winLastMs)"
+        )
         DiagLog.log(
             "ai: stt sherpa-whisper init (threads=$threads, mels=$featureDim, lang=${langArg.ifEmpty { "auto" }}, windows=${windows.size}, vad=${vadSpans.size}, diarized=${rawTurns.isNotEmpty()})"
         )
@@ -573,7 +573,9 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
                     task = "transcribe",
                     tailPaddings = 300,
                     enableTokenTimestamps = true,
-                    enableSegmentTimestamps = true,
+                    // Keep false so Whisper emits OpenAI's no_timestamps DTW anchor token, avoids
+                    // wasting token budget on <|t|> markers, and avoids premature segment-EOT cutoffs.
+                    enableSegmentTimestamps = false,
                 ),
                 tokens = model.tokensPath,
                 numThreads = threads,
@@ -597,11 +599,14 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
                 samples.copyInto(paddedSlice, destinationOffset = 0, startIndex = win.startSample, endIndex = win.endSample)
                 val stream = recognizer.createStream()
                 try {
+                    // Critical for Hebrew byte-level BPE (2.5–4.5 tokens/word): sherpa-onnx's default
+                    // max_tokens_per_second=6 truncates dense Hebrew windows and call endings!
+                    stream.setOption("max_tokens_per_second", "16")
                     stream.acceptWaveform(paddedSlice, PcmResampler.TARGET_SAMPLE_RATE)
                     recognizer.decode(stream)
                     val result = recognizer.getResult(stream)
                     var text = TranscriptPostProcessor.stripRepetitionLoops(result.text)
-                    // Deduplicate boundary words if this window overlapped the previous window on a >22s monologue.
+                    // Deduplicate boundary words if this window overlapped the previous window on a >16s monologue.
                     if (idx > 0 && win.startMs < windows[idx - 1].endMs && allSegments.isNotEmpty() && text.isNotEmpty()) {
                         val prevText = allSegments.last().text
                         val merged = TranscriptPostProcessor.mergeOverlappingText(prevText, text)
@@ -663,7 +668,7 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
                         doneFrac,
                     )
                     DiagLog.log(
-                        "ai: stt sherpa-whisper window ${idx + 1}/${windows.size} done (toks=${result.tokens.size}, ts=${result.timestamps.size})"
+                        "ai: stt sherpa-whisper window ${idx + 1}/${windows.size} [${win.startMs}..${win.endMs}ms] done (toks=${result.tokens.size}, ts=${result.timestamps.size})"
                     )
                 } finally {
                     runCatching { stream.release() }

@@ -255,10 +255,10 @@ class TelephonyAudioConditioner(
         a1 = (-2.0 * cosW0) / a0
         a2 = (1.0 - alpha) / a0
 
-        envAttackCoeff = exp(-1.0 / (sr * 0.015))   // 15 ms attack
+        envAttackCoeff = exp(-1.0 / (sr * 0.012))   // 12 ms attack
         envReleaseCoeff = exp(-1.0 / (sr * 0.180))  // 180 ms release
-        gainAttackCoeff = exp(-1.0 / (sr * 0.020))  // 20 ms gain reduction
-        gainReleaseCoeff = exp(-1.0 / (sr * 0.250)) // 250 ms gain recovery
+        gainAttackCoeff = exp(-1.0 / (sr * 0.012))  // 12 ms fast gain reduction on loud peaks
+        gainReleaseCoeff = exp(-1.0 / (sr * 0.220)) // 220 ms smooth gain recovery
     }
 
     fun processInPlace(samples: ShortArray) {
@@ -288,18 +288,21 @@ class TelephonyAudioConditioner(
         val eCoeff = if (absHp > env) envAttackCoeff else envReleaseCoeff
         env = eCoeff * env + (1.0 - eCoeff) * absHp
 
-        // 3. Noise-gated AGC / DRC target gain
-        val desiredGainDb = if (env > NOISE_GATE_LINEAR) {
+        // 3. Soft-gated AGC / DRC target gain.
+        // Uses a smooth ramp between NOISE_GATE_FLOOR (~-62 dB) and NOISE_GATE_FULL (~-50 dB) so
+        // quiet far-end voices (-45 to -35 dBFS) get lifted cleanly while digital silence stays flat.
+        val desiredGainDb = if (env > NOISE_GATE_FLOOR) {
             val envDb = 20.0 * log10(env.coerceAtLeast(1e-6))
-            if (envDb < TARGET_LEVEL_DB) {
-                // Boost quiet far-end voices gently (up to +18 dB max)
-                ((TARGET_LEVEL_DB - envDb) * 0.65).coerceAtMost(MAX_BOOST_DB)
+            val rawGainDb = if (envDb < TARGET_LEVEL_DB) {
+                ((TARGET_LEVEL_DB - envDb) * 0.78).coerceAtMost(MAX_BOOST_DB)
             } else {
-                // Compress loud near-end peaks gently (3:1 ratio)
-                ((TARGET_LEVEL_DB - envDb) * 0.67).coerceAtLeast(MAX_CUT_DB)
+                ((TARGET_LEVEL_DB - envDb) * 0.72).coerceAtLeast(MAX_CUT_DB)
             }
+            val gateWeight = ((env - NOISE_GATE_FLOOR) / (NOISE_GATE_FULL - NOISE_GATE_FLOOR))
+                .coerceIn(0.0, 1.0)
+            if (rawGainDb > 0.0) rawGainDb * gateWeight else rawGainDb
         } else {
-            // Below noise gate: decay smoothly back to unity so silence/hiss is never boosted
+            // Below noise floor: decay smoothly back to unity so silence/hiss is never boosted
             0.0
         }
 
@@ -320,12 +323,61 @@ class TelephonyAudioConditioner(
     }
 
     companion object {
-        // ~ -46 dBFS noise gate so dead air / line hum is never amplified
-        private const val NOISE_GATE_LINEAR = 0.005
-        private const val TARGET_LEVEL_DB = -17.0
-        private const val MAX_BOOST_DB = 18.0
-        private const val MAX_CUT_DB = -12.0
+        // Smooth soft-gate between ~-62 dB and ~-50 dB (mean rectified envelope) so soft callers
+        // around -45..-35 dBFS still receive full leveling without boosting digital silence.
+        private const val NOISE_GATE_FLOOR = 0.0008
+        private const val NOISE_GATE_FULL = 0.0030
+        private const val TARGET_LEVEL_DB = -16.0
+        private const val MAX_BOOST_DB = 22.0
+        private const val MAX_CUT_DB = -14.0
         private const val SOFT_LIMIT_KNEE = 0.85
+    }
+}
+
+/** Zero-PII technical level summary of decoded 16 kHz audio for diagnosing quiet callers / clipping. */
+data class AudioLevelSummary(
+    val durationMs: Long,
+    val p10Db: Int,
+    val p50Db: Int,
+    val p90Db: Int,
+    val activeFramePercent: Int,
+) {
+    companion object {
+        fun measure(samples: FloatArray, sampleRate: Int = PcmResampler.TARGET_SAMPLE_RATE): AudioLevelSummary {
+            if (samples.isEmpty() || sampleRate <= 0) {
+                return AudioLevelSummary(0L, -96, -96, -96, 0)
+            }
+            val durationMs = (samples.size.toLong() * 1000L) / sampleRate
+            val frameLen = (sampleRate / 10).coerceAtLeast(1) // 100 ms frames
+            val frames = (samples.size / frameLen).coerceAtLeast(1)
+            val dbs = FloatArray(frames)
+            var active = 0
+            for (f in 0 until frames) {
+                val start = f * frameLen
+                val end = minOf(samples.size, start + frameLen)
+                var sumSq = 0.0
+                var i = start
+                var n = 0
+                while (i < end) {
+                    val v = samples[i].toDouble()
+                    sumSq += v * v
+                    n++
+                    i += 4
+                }
+                val rms = sqrt(sumSq / n.coerceAtLeast(1))
+                if (rms >= 0.002) active++
+                dbs[f] = (20.0 * log10(rms.coerceAtLeast(1e-5))).toFloat()
+            }
+            dbs.sort()
+            fun pct(p: Float): Int = dbs[(p * (frames - 1)).toInt().coerceIn(0, frames - 1)].toInt()
+            return AudioLevelSummary(
+                durationMs = durationMs,
+                p10Db = pct(0.10f),
+                p50Db = pct(0.50f),
+                p90Db = pct(0.90f),
+                activeFramePercent = ((active * 100) / frames).coerceIn(0, 100),
+            )
+        }
     }
 }
 
