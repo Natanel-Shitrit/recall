@@ -11,6 +11,9 @@ import androidx.work.WorkerParameters
 import io.github.joroizin.callrecorder.R
 import io.github.joroizin.callrecorder.app
 import io.github.joroizin.callrecorder.data.DiagLog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 /**
  * Background [CoroutineWorker] that runs on-device transcription, summarization, and semantic
@@ -42,11 +45,15 @@ class CallProcessingWorker(
                 }
             }
             Result.success()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             DiagLog.log("ai: worker error (${e.javaClass.simpleName})")
             Result.failure()
         } finally {
-            coordinator.onWorkerFinished()
+            withContext(NonCancellable) {
+                coordinator.onWorkerFinished(wasStopped = isStopped)
+            }
         }
     }
 

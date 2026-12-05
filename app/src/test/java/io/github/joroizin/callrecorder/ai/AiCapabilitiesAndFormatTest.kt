@@ -106,4 +106,57 @@ class AiCapabilitiesAndFormatTest {
         assertEquals(LlmModelFormat.LITERT_LM, ModelFormatDetector.detectLlmFormat("/models/gemma-4-E2B-it_Google_Tensor_G5.litertlm"))
         assertEquals(LlmModelFormat.GGUF, ModelFormatDetector.detectLlmFormat("/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"))
     }
+
+    @Test
+    fun detectsDiarizationFolderAndRejectsSttFolder() {
+        val diar = ModelFormatDetector.detectDiarizationModel(
+            rootPath = "/data/models/diar_pyannote",
+            filesInDirectory = listOf(
+                "segmentation.onnx",
+                "segmentation.int8.onnx",
+                "speaker_embedding.onnx",
+            ),
+        )
+        assertTrue(diar != null)
+        assertTrue(diar!!.segmentationPath.endsWith("segmentation.int8.onnx"))
+        assertTrue(diar.embeddingPath.endsWith("speaker_embedding.onnx"))
+
+        val rejectedStt = ModelFormatDetector.detectDiarizationModel(
+            rootPath = "/data/models/stt_whisper",
+            filesInDirectory = listOf(
+                "encoder.int8.onnx",
+                "decoder.int8.onnx",
+                "tokens.txt",
+            ),
+        )
+        assertEquals(null, rejectedStt)
+    }
+
+    @Test
+    fun detectsWhisperFeatureDimForLargeV3TurboVsBase() {
+        assertEquals(
+            128,
+            ModelFormatDetector.detectWhisperFeatureDim(
+                encoderPath = "/data/models/stt_ivrit-whisper-large-v3-turbo-hebrew-sherpa/encoder.int8.onnx",
+                rootPath = "/data/models/stt_ivrit-whisper-large-v3-turbo-hebrew-sherpa",
+            )
+        )
+        assertEquals(
+            80,
+            ModelFormatDetector.detectWhisperFeatureDim(
+                encoderPath = "/data/models/stt_whisper-base/base-encoder.int8.onnx",
+                rootPath = "/data/models/stt_whisper-base",
+            )
+        )
+    }
+
+    @Test
+    fun appliesAppropriateEmbeddingPrefixesByModelFamily() {
+        assertEquals("search_document: שלום", ModelFormatDetector.formatEmbedDocument("nomic-embed-text-v1.5.gguf", "שלום"))
+        assertEquals("search_query: שלום", ModelFormatDetector.formatEmbedQuery("nomic-embed-text-v1.5.gguf", "שלום"))
+        assertEquals("passage: שלום", ModelFormatDetector.formatEmbedDocument("multilingual-e5-base.gguf", "שלום"))
+        assertEquals("query: שלום", ModelFormatDetector.formatEmbedQuery("multilingual-e5-base.gguf", "שלום"))
+        assertEquals("שלום", ModelFormatDetector.formatEmbedDocument("bge-m3-Q4_K_M.gguf", "שלום"))
+        assertEquals("שלום", ModelFormatDetector.formatEmbedQuery("bge-m3-Q4_K_M.gguf", "שלום"))
+    }
 }

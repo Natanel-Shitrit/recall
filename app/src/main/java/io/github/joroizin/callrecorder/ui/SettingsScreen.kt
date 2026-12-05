@@ -37,6 +37,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -147,6 +148,9 @@ fun SettingsScreen(
                     checked = settings.useMediaStoreScan,
                 ) { v -> store.update { it.copy(useMediaStoreScan = v) } }
             }
+
+            SectionTitle("On-Device AI")
+            AiSettingsSection()
 
             SectionTitle("Appearance")
             SettingsCard {
@@ -334,12 +338,44 @@ private fun SwitchRow(title: String, description: String, checked: Boolean, onCh
 @Composable
 fun DiagnosticsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
-    var text by remember { mutableStateOf(DiagLog.read()) }
+    val lines by DiagLog.lines.collectAsStateWithLifecycle()
+    val text = remember(lines) { lines.joinToString("\n") }
+    val verticalScroll = rememberScrollState()
+    var initialScrollDone by remember { mutableStateOf(false) }
+
+    // Auto-scroll to newest log entries on open and whenever new lines arrive while near the bottom.
+    LaunchedEffect(lines.lastOrNull(), verticalScroll.maxValue) {
+        if (lines.isEmpty() || verticalScroll.maxValue == 0) return@LaunchedEffect
+        val nearBottom = !initialScrollDone || (verticalScroll.maxValue - verticalScroll.value) <= 200
+        if (nearBottom) {
+            verticalScroll.scrollTo(verticalScroll.maxValue)
+            initialScrollDone = true
+        }
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Diagnostic log") },
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Diagnostic log")
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                        ) {
+                            Text(
+                                text = "LIVE",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(painterResource(R.drawable.ic_back), contentDescription = "Back")
@@ -355,10 +391,7 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
                         enabled = text.isNotEmpty(),
                     ) { Text("Copy") }
                     TextButton(
-                        onClick = {
-                            DiagLog.clear()
-                            text = ""
-                        },
+                        onClick = { DiagLog.clear() },
                         enabled = text.isNotEmpty(),
                     ) { Text("Clear") }
                 },
@@ -390,7 +423,7 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        "Technical sync events only — no phone numbers or contact names.",
+                        "Technical sync & AI events only — updates live, never logs personal info.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -425,7 +458,7 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
                             style = MaterialTheme.typography.titleSmall,
                         )
                         Text(
-                            text = "Sync events will appear here when Recall scans your folder.",
+                            text = "Events will stream here live as Recall scans or runs AI.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -445,7 +478,7 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
                         softWrap = false,
                         modifier = Modifier
                             .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
+                            .verticalScroll(verticalScroll)
                             .horizontalScroll(rememberScrollState())
                             .padding(16.dp),
                     )

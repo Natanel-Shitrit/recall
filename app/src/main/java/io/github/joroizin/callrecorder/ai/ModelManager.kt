@@ -8,9 +8,16 @@ import java.io.File
 
 enum class ModelSlot(val prefix: String, val label: String) {
     STT("stt", "Speech-to-Text (Parakeet / Whisper)"),
+    DIARIZATION("diar", "Speaker Separation (Diarization)"),
     LLM("llm", "LLM (Summarization)"),
     EMBED("embed", "Embeddings (Smart Search)"),
 }
+
+data class DiarizationModelDescriptor(
+    val rootPath: String,
+    val segmentationPath: String,
+    val embeddingPath: String,
+)
 
 sealed interface SttModelDescriptor {
     val rootPath: String
@@ -101,6 +108,86 @@ object ModelFormatDetector {
             )
         }
         return null
+    }
+
+    /**
+     * Inspects a folder for a `sherpa-onnx` offline speaker diarization bundle consisting of
+     * a pyannote segmentation `.onnx` model + a speaker embedding `.onnx` model (e.g. 3D-Speaker / WeSpeaker).
+     */
+    fun detectDiarizationModel(
+        rootPath: String,
+        filesInDirectory: List<String>,
+    ): DiarizationModelDescriptor? {
+        val trimmed = rootPath.trim()
+        if (trimmed.isEmpty() || filesInDirectory.isEmpty()) return null
+        val onnxFiles = filesInDirectory.filter { it.lowercase().endsWith(".onnx") }
+        if (onnxFiles.size < 2) return null
+
+        fun pickPreferInt8(candidates: List<String>): String? {
+            if (candidates.isEmpty()) return null
+            return candidates.firstOrNull { it.lowercase().contains("int8") } ?: candidates.first()
+        }
+
+        val segCandidates = onnxFiles.filter { name ->
+            val l = name.lowercase()
+            l.contains("seg") || l.contains("pyannote") || l.contains("reverb") ||
+                l == "model.onnx" || l == "model.int8.onnx"
+        }
+        val embedCandidates = onnxFiles.filter { name ->
+            val l = name.lowercase()
+            l.contains("embed") || l.contains("speaker") || l.contains("eres2net") ||
+                l.contains("wespeaker") || l.contains("campplus") || l.contains("ecapa") ||
+                l.contains("titanet") || l.contains("3dspeaker")
+        }
+
+        val seg = pickPreferInt8(segCandidates)
+            ?: pickPreferInt8(onnxFiles.filterNot { it in embedCandidates })
+        val embed = pickPreferInt8(embedCandidates.filterNot { it == seg })
+            ?: pickPreferInt8(onnxFiles.filterNot { it == seg })
+
+        if (seg == null || embed == null || seg == embed) return null
+        // Guard against misclassifying a Whisper/Parakeet folder (encoder + decoder).
+        val bothAreSttParts = (seg.lowercase().contains("encoder") || seg.lowercase().contains("decoder")) &&
+            (embed.lowercase().contains("encoder") || embed.lowercase().contains("decoder"))
+        if (bothAreSttParts) return null
+
+        return DiarizationModelDescriptor(
+            rootPath = trimmed,
+            segmentationPath = joinPath(trimmed, seg),
+            embeddingPath = joinPath(trimmed, embed),
+        )
+    }
+
+    /**
+     * Detects the expected mel-filterbank dimension for a Whisper ONNX encoder:
+     * Whisper `large-v3` and `large-v3-turbo` require `128` mel bins, whereas older Whisper sizes
+     * (`tiny`, `base`, `small`, `medium`, `large-v1/v2`) use `80`.
+     */
+    fun detectWhisperFeatureDim(encoderPath: String, rootPath: String = ""): Int {
+        val combined = "$rootPath/$encoderPath".lowercase()
+        if (combined.contains("large-v3") || combined.contains("large_v3") || combined.contains("turbo")) {
+            return 128
+        }
+        return 80
+    }
+
+    /** Formats document/query text with model-appropriate prefixes (`nomic` vs `e5` vs raw for `bge-m3`). */
+    fun formatEmbedDocument(embedModelPath: String, text: String): String {
+        val lower = embedModelPath.lowercase()
+        return when {
+            lower.contains("nomic") -> "search_document: $text"
+            lower.contains("e5") -> "passage: $text"
+            else -> text
+        }
+    }
+
+    fun formatEmbedQuery(embedModelPath: String, query: String): String {
+        val lower = embedModelPath.lowercase()
+        return when {
+            lower.contains("nomic") -> "search_query: $query"
+            lower.contains("e5") -> "query: $query"
+            else -> query
+        }
     }
 
     private fun joinPath(dir: String, file: String): String =
@@ -226,6 +313,97 @@ class ModelManager(context: Context) {
             tmpDir.deleteRecursively()
             throw t
         }
+    }
+
+    /**
+     * Imports a `sherpa-onnx` speaker diarization folder picked via `ACTION_OPEN_DOCUMENT_TREE`
+     * containing a pyannote segmentation `.onnx` file and a speaker embedding `.onnx` file.
+     */
+    fun importDiarizationDirectory(treeUri: Uri): ImportedModel {
+        val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val folderName = treeDocId.substringAfterLast('/').substringAfterLast(':').ifBlank { "diarization" }
+        val safeFolder = sanitize(folderName)
+        val targetDir = File(dir, "${ModelSlot.DIARIZATION.prefix}_$safeFolder")
+        val tmpDir = File(dir, "${ModelSlot.DIARIZATION.prefix}_${safeFolder}.tmp")
+        if (tmpDir.exists()) tmpDir.deleteRecursively()
+        tmpDir.mkdirs()
+
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+
+        var totalBytes = 0L
+        try {
+            val entries = ArrayList<Pair<String, String>>()
+            appContext.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val docId = c.getString(0) ?: continue
+                    val name = c.getString(1) ?: continue
+                    val mime = c.getString(2).orEmpty()
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                    if (name.lowercase().endsWith(".onnx")) {
+                        entries += docId to name
+                    }
+                }
+            }
+
+            require(entries.size >= 2) {
+                "Selected folder must contain both a segmentation .onnx and a speaker embedding .onnx model."
+            }
+
+            val names = entries.map { it.second }
+            val hasInt8Seg = names.any {
+                val l = it.lowercase()
+                l.contains("int8") && (l.contains("seg") || l.contains("pyannote") || l == "model.int8.onnx")
+            }
+
+            for ((docId, name) in entries) {
+                val l = name.lowercase()
+                if (hasInt8Seg && !l.contains("int8") && (l.contains("seg") || l.contains("pyannote") || l == "model.onnx")) {
+                    continue
+                }
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                val dest = File(tmpDir, sanitize(name))
+                appContext.contentResolver.openInputStream(docUri)?.use { input ->
+                    dest.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 256 * 1024)
+                    }
+                } ?: error("Could not read $name from selected folder.")
+                totalBytes += dest.length()
+            }
+
+            val descriptor = resolveDiarizationDescriptor(tmpDir.absolutePath)
+            require(descriptor != null) {
+                "Folder is missing required segmentation + speaker embedding .onnx files."
+            }
+
+            if (targetDir.exists()) targetDir.deleteRecursively()
+            if (!tmpDir.renameTo(targetDir)) {
+                error("Could not finalize imported diarization model folder.")
+            }
+            clearOtherSlotEntries(ModelSlot.DIARIZATION, keep = targetDir)
+
+            return ImportedModel(
+                path = targetDir.absolutePath,
+                displayName = folderName,
+                sizeBytes = totalBytes,
+            )
+        } catch (t: Throwable) {
+            tmpDir.deleteRecursively()
+            throw t
+        }
+    }
+
+    /** Resolves an imported diarization folder path into a concrete [DiarizationModelDescriptor]. */
+    fun resolveDiarizationDescriptor(path: String?): DiarizationModelDescriptor? {
+        if (path.isNullOrBlank()) return null
+        val f = File(path)
+        if (!f.exists() || !f.isDirectory) return null
+        val childNames = f.listFiles()?.filter { it.isFile }?.map { it.name }.orEmpty()
+        return ModelFormatDetector.detectDiarizationModel(f.absolutePath, childNames)
     }
 
     /** Resolves an imported STT path (file or directory) into a concrete [SttModelDescriptor]. */

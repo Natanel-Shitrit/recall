@@ -12,9 +12,9 @@ data class SummaryResult(
  */
 object SummaryParser {
     const val SYSTEM_PROMPT =
-        "You summarize phone call transcripts accurately and concisely. " +
+        "You summarize a single phone call transcript accurately and concisely. " +
             "Always respond in the SAME language as the transcript. " +
-            "Never invent facts not present in the transcript. " +
+            "Use ONLY facts explicitly stated in the provided transcript; never invent, assume, or borrow details from anywhere else. " +
             "Format your answer strictly as:\n" +
             "SUMMARY: <1-2 sentence overview>\n" +
             "KEY_POINTS:\n" +
@@ -109,7 +109,11 @@ object SummaryParser {
         lower == "summary" ||
             lower.startsWith("summary:") ||
             lower == "overview" ||
-            lower.startsWith("overview:")
+            lower.startsWith("overview:") ||
+            lower == "סיכום" ||
+            lower.startsWith("סיכום:") ||
+            lower == "תקציר" ||
+            lower.startsWith("תקציר:")
 
     private fun isKeyPointsHeader(lower: String): Boolean =
         lower == "key_points" ||
@@ -119,7 +123,15 @@ object SummaryParser {
             lower == "takeaways" ||
             lower.startsWith("takeaways:") ||
             lower == "highlights" ||
-            lower.startsWith("highlights:")
+            lower.startsWith("highlights:") ||
+            lower == "נקודות עיקריות" ||
+            lower.startsWith("נקודות עיקריות:") ||
+            lower == "עיקרי הדברים" ||
+            lower.startsWith("עיקרי הדברים:") ||
+            lower == "נקודות מרכזיות" ||
+            lower.startsWith("נקודות מרכזיות:") ||
+            lower == "משימות" ||
+            lower.startsWith("משימות:")
 
     private fun isBulletLine(line: String): Boolean =
         Regex("""^(?:[-•*]|\d+[.)])\s+""").containsMatchIn(line) ||

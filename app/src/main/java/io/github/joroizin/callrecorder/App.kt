@@ -92,11 +92,11 @@ class App : Application() {
 
             launchMissingDurationProbe()
 
+            aiCoordinator.pruneDeletedRecordings()
+
             val cfg = settings.flow.value
             if (cfg.autoProcessNewCalls && cfg.hasSttModel && newlyAddedIds.isNotEmpty()) {
-                for (id in newlyAddedIds) {
-                    aiCoordinator.enqueueRecording(id)
-                }
+                aiCoordinator.enqueueRecordings(newlyAddedIds)
             }
         }
     }

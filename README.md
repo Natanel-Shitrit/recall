@@ -26,11 +26,13 @@ The app declares **no `INTERNET` permission**, no microphone permission, no acce
 - **Material You & Adaptive Icon:**
   - Dynamic Material 3 color theme (light & dark) and custom **Recall Search Ring** Adaptive Icon with Material You monochrome themed icon support.
 
-### In Progress (PR [#3](https://github.com/Natanel-Shitrit/call-recorder/pull/3) — `feat/local-ai-smart-search`)
-- **100% on-device AI** powered by `whisper.cpp` + `llama.cpp` (no cloud APIs, no Google Play Services / AICore):
-  - **Transcription:** Local Whisper models with detected language and interactive tap-to-seek timestamped segments.
-  - **Summarization:** Local quantized GGUF LLMs producing concise summaries and key points in the same language as the call.
-  - **Smart Search:** Natural-language hybrid search combining multilingual lexical scoring and semantic vector embeddings with clickable timestamp jumps.
+- **100% On-Device AI (Runtime on `main`, full UI in PR [#10](https://github.com/Natanel-Shitrit/call-recorder/pull/10)):**
+  - Zero cloud APIs, zero Google Play Services / AICore, and zero `INTERNET` permission — runs strictly locally via `sherpa-onnx`, `whisper.cpp` / `llama.cpp`, and `LiteRT-LM` (with Tensor G5+ NPU support).
+  - **Transcription:** Local Whisper GGML (`.bin`, including Hebrew-tuned `ivrit-ai/whisper-large-v3-turbo`) or `sherpa-onnx` folders (Parakeet TDT / Whisper INT8) with language presets (including Hebrew `עברית`) and interactive tap-any-word audio seeking.
+  - **Speaker Separation (Diarization):** Offline `pyannote` + `3D-Speaker` diarization renders calls as alternating **Speaker 1 / Speaker 2** chat bubbles (defaulting to 2 speakers for phone calls, with 3-speaker / auto-detect options).
+  - **Summarization:** Local `.gguf` (e.g., `Gemma 3 4B IT`, `Qwen`) or `.litertlm` (e.g., `Gemma 4` Tensor NPU) models generating summaries and key points in the call's language (English & Hebrew headers supported).
+  - **Smart Search:** Natural-language hybrid search combining lexical scoring and multilingual semantic embeddings (e.g., `bge-m3`, `multilingual-e5`, `nomic-embed-text`) with clickable `Play MM:SS` timestamp jumps.
+  - **Background Queue & Live Progress:** AndroidX `WorkManager` pipeline with optional charging-only constraint, live progress bars directly in the recordings list and AI Notes sheet, and a real-time streaming Diagnostic Log.
 
 ---
 
@@ -85,25 +87,37 @@ signing.keyPassword=...
 
 ```text
 app/src/main/java/io/github/joroizin/callrecorder/
-  App.kt                         Application singleton wiring settings, store, and sync
+  App.kt                         Application singleton wiring settings, store, AI runtime, and sync
+  ai/
+    AiCapabilities.kt            SoC/RAM detection, thread tuning, and Tensor NPU AOT gating
+    AiEngines.kt                 Single-Mutex LocalAiRuntime (sherpa-onnx, whisper.cpp, llama.cpp, LiteRT-LM)
+    AudioWavDecoder.kt           Off-thread MediaExtractor/MediaCodec -> 16 kHz mono WAV decoder
+    CallProcessingCoordinator.kt WorkManager queue, live granular progress, and Smart Search
+    CallProcessingWorker.kt      Background CoroutineWorker with generic zero-PII foreground notification
+    ModelManager.kt              Local file/folder model importer and format/prefix detector
+    SmartSearchEngine.kt         Hybrid lexical + cosine-vector search with timestamp jump extraction
+    SummaryParser.kt             Structured English/Hebrew summary & bullet parser
+    TranscriptChunker.kt         Pause-aligned windowing, diarization turn merging, sentence & word seeking
   data/
     CallRecordingsScanner.kt     SAF + MediaStore discovery for Recordings/CallRecordings
     FilenameParser.kt            GrapheneOS / AOSP Dialer filename parser (unit-tested)
     RecordingMetadata.kt         Off-thread MediaExtractor/MediaMetadataRetriever prober & formatter
-    RecordingStore.kt            SQLite index (`call_notes.db`) with incremental URI sync
+    RecordingStore.kt            SQLite index (`call_notes.db`) with segments, chunks, embeddings & FTS5
     SettingsStore.kt             SharedPreferences + StateFlow settings store
-    DiagLog.kt                   On-device technical diagnostic log (no PII)
+    DiagLog.kt                   Real-time streaming on-device diagnostic log (zero PII)
   service/
     CallInfoResolver.kt          Optional Call Log + Contacts enrichment
   ui/
     MainActivity.kt              Edge-to-edge Material 3 dynamic theme & screen routing
     Setup.kt                     GrapheneOS folder + Storage Scopes + optional Call Log checklist
-    RecordingsScreen.kt          Timeline list, search, player bar, animated Info bottom sheet
+    RecordingsScreen.kt          Timeline list, Smart Search, live AI progress, player bar, Info sheet
+    AiNotesSheet.kt              Speaker chat bubbles, tap-any-word seek, live 3-stage progress stepper
+    AiSettingsSection.kt         Local model import slots, language/speaker/accelerator controls
     PlayerController.kt          MediaPlayer wrapper for content:// URIs with speed & seek
-    SettingsScreen.kt            Folder config, setup checklist, privacy info, diagnostic log
+    SettingsScreen.kt            Folder config, AI settings, setup checklist, privacy info, live log
 ```
 
-For architectural decisions, engineering lessons learned, and the roadmap for upcoming features (including on-device AI in PR #3), see [AGENTS.md](AGENTS.md).
+For architectural decisions, real-device benchmarks ([docs/research/ai-runtime-compatibility.md](docs/research/ai-runtime-compatibility.md)), engineering lessons learned, and the roadmap, see [AGENTS.md](AGENTS.md).
 
 ---
 
