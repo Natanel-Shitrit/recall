@@ -26,9 +26,9 @@ Recall declares **no `INTERNET` permission**, no microphone permission, no acces
   - Soft, low-chroma Material 3 sage tonal theme (light & dark) with optional Material You dynamic wallpaper colors, plus the custom **Recall Search Ring** Adaptive Icon with monochrome themed icon support.
 - **100% On-Device AI (Transcription, Diarization, Summarization & Smart Search):**
   - Zero cloud APIs, zero Google Play Services / AICore, and zero `INTERNET` permission — runs strictly locally via `sherpa-onnx`, `whisper.cpp` / `llama.cpp`, and `LiteRT-LM` (with Tensor G5+ NPU support).
-  - **Transcription:** Local Whisper GGML (`.bin`, including Hebrew-tuned `ivrit-ai/whisper-large-v3-turbo`) or `sherpa-onnx` folders (Parakeet TDT / Whisper INT8) with language presets (including Hebrew `עברית`) and interactive tap-any-word audio seeking.
-  - **Speaker Separation (Diarization):** Offline `pyannote` + `3D-Speaker` diarization renders calls as alternating **Speaker 1 / Speaker 2** chat bubbles (defaulting to 2 speakers for phone calls, with 3-speaker / auto-detect options).
-  - **Summarization:** Local `.gguf` (e.g., `Gemma 3 4B IT`, `Qwen`) or `.litertlm` (e.g., `Gemma 4` Tensor NPU) models generating summaries and key points in the call's language (English & Hebrew headers supported).
+  - **Transcription:** Local `sherpa-onnx` folders (Whisper ONNX / Parakeet TDT) or Whisper GGML (`.bin`, including Hebrew-tuned `ivrit-ai/whisper-large-v3-turbo`) backed by anti-aliased telephony audio conditioning (Kaiser-sinc resampling, 90 Hz HPF, noise-gated AGC) and bundled MIT **Silero VAD**, with language presets (including Hebrew `עברית`) and interactive tap-any-word audio seeking.
+  - **Automatic Speaker Separation (Diarization):** Two-stage offline diarization (`reverb-diarization-v1` / `pyannote` FP32 segmentation + `TitaNet-Large` / `WeSpeaker` embeddings + cosine AHC & micro-cluster consolidation) automatically discovers 1, 2, or 3+ speakers without an artificial 2-speaker cap and renders calls as alternating speaker chat bubbles.
+  - **Summarization:** Local `.gguf` (e.g., `Gemma 3 4B IT`, `Qwen`) or `.litertlm` (e.g., `Gemma 4` Tensor NPU) models with native chat-template formatting, language-validated summaries & key points (`Match call` / `עברית` / `English`), and English & Hebrew header parsing.
   - **Smart Search:** Natural-language hybrid search combining lexical scoring and multilingual semantic embeddings (e.g., `bge-m3`, `multilingual-e5`, `nomic-embed-text`) with clickable `Play MM:SS` timestamp jumps.
   - **Background Queue & Live Progress:** AndroidX `WorkManager` pipeline with persisted queue survival across restarts, optional charging-only constraint + one-tap *Process now* override, live progress bars in the recordings list and AI Notes sheet, and a real-time streaming Diagnostic Log.
 
@@ -91,13 +91,13 @@ app/src/main/java/com/recall/
     AiCapabilities.kt            SoC/RAM detection, thread tuning, and Tensor NPU AOT gating
     AiEngines.kt                 Single-Mutex LocalAiRuntime (sherpa-onnx, whisper.cpp, llama.cpp, LiteRT-LM)
     AiPowerConstraint.kt         Power-constraint diagnostics, queue persistence codec & batching
-    AudioWavDecoder.kt           Off-thread MediaExtractor/MediaCodec -> 16 kHz mono WAV decoder
+    AudioWavDecoder.kt           Off-thread MediaCodec decoder + Kaiser-sinc resampler & telephony DRC/AGC
     CallProcessingCoordinator.kt WorkManager queue, live granular progress, and Smart Search
     CallProcessingWorker.kt      Background CoroutineWorker with generic zero-PII foreground notification
     ModelManager.kt              Local file/folder model importer and format/prefix detector
     SmartSearchEngine.kt         Hybrid lexical + cosine-vector search with timestamp jump extraction
-    SummaryParser.kt             Structured English/Hebrew summary & bullet parser
-    TranscriptChunker.kt         Pause-aligned windowing, diarization turn merging, sentence & word seeking
+    SummaryParser.kt             Language-consistent prompt builder, script validator & EN/HE summary parser
+    TranscriptChunker.kt         Silero VAD windowing, two-stage speaker consolidation, sentence & word seeking
   data/
     CallRecordingsScanner.kt     SAF + MediaStore discovery for Recordings/CallRecordings
     DiagLog.kt                   Real-time streaming on-device diagnostic log (zero PII)
@@ -119,7 +119,7 @@ app/src/main/java/com/recall/
     Theme.kt                     Soft Material 3 sage tonal palette & Material You dynamic theme support
 ```
 
-For architectural decisions, real-device benchmarks ([docs/research/ai-runtime-compatibility.md](docs/research/ai-runtime-compatibility.md)), engineering lessons learned, and the roadmap, see [AGENTS.md](AGENTS.md).
+For architectural decisions, real-device benchmarks ([docs/research/ai-runtime-compatibility.md](docs/research/ai-runtime-compatibility.md)), audio DSP / Hebrew STT / diarization / summary quality research ([docs/research/audio-stt-diarization-summary-quality.md](docs/research/audio-stt-diarization-summary-quality.md)), engineering lessons learned, and the roadmap, see [AGENTS.md](AGENTS.md).
 
 ---
 
