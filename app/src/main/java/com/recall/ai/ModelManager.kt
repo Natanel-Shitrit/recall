@@ -305,18 +305,29 @@ class ModelManager(context: Context) {
                 "Selected folder does not contain sherpa-onnx model files (.onnx + tokens.txt)."
             }
 
-            // If both fp32 and int8 encoder/decoder/joiner exist, skip the redundant fp32 copies to save storage.
+            // Deduplicate encoder/decoder/joiner variants while matching ModelFormatDetector.detectSttModel:
+            // - Encoders & joiners: prefer INT8 to save storage and RAM.
+            // - Transducer (Parakeet) decoders: prefer INT8.
+            // - Whisper decoders: prefer FP16/FP32 over INT8 so 4-layer turbo logits stay sharp.
             val names = entries.map { it.second }
+            val hasJoiner = names.any { it.lowercase().endsWith(".onnx") && it.lowercase().contains("joiner") }
             val hasInt8Encoder = names.any { it.lowercase().contains("encoder") && it.lowercase().contains("int8") }
-            val hasInt8Decoder = names.any { it.lowercase().contains("decoder") && it.lowercase().contains("int8") }
             val hasInt8Joiner = names.any { it.lowercase().contains("joiner") && it.lowercase().contains("int8") }
+            val decoderNames = names.filter { it.lowercase().endsWith(".onnx") && it.lowercase().contains("decoder") }
+            val preferredDecoder = if (hasJoiner) {
+                decoderNames.firstOrNull { it.lowercase().contains("int8") } ?: decoderNames.firstOrNull()
+            } else {
+                decoderNames.firstOrNull { it.lowercase().contains("fp16") }
+                    ?: decoderNames.firstOrNull { !it.lowercase().contains("int8") }
+                    ?: decoderNames.firstOrNull()
+            }
 
             for ((docId, name) in entries) {
                 val lower = name.lowercase()
-                if (lower.endsWith(".onnx") && !lower.contains("int8")) {
-                    if (lower.contains("encoder") && hasInt8Encoder) continue
-                    if (lower.contains("decoder") && hasInt8Decoder) continue
-                    if (lower.contains("joiner") && hasInt8Joiner) continue
+                if (lower.endsWith(".onnx")) {
+                    if (lower.contains("encoder") && !lower.contains("int8") && hasInt8Encoder) continue
+                    if (lower.contains("joiner") && !lower.contains("int8") && hasInt8Joiner) continue
+                    if (lower.contains("decoder") && preferredDecoder != null && name != preferredDecoder) continue
                 }
                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                 val dest = File(tmpDir, sanitize(name))

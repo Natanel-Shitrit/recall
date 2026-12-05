@@ -602,6 +602,18 @@ class CallProcessingCoordinator(
         }
     }
 
+    internal suspend fun markInterruptedBatchFailed(recordingIds: List<Long>) = withContext(Dispatchers.IO) {
+        val msg = "Processing was interrupted repeatedly (out of memory or native error). Tap Re-process to try again."
+        for (id in recordingIds) {
+            removePendingJob(id)
+            if (store.getById(id) != null) {
+                store.setAiStatus(id, AiStatus.ERROR, msg)
+            }
+        }
+        onWorkerFinished(wasStopped = false)
+        _state.update { it.copy(lastError = msg) }
+    }
+
     /** Hybrid on-device Smart Search (lexical + optional semantic vector + optional LLM keyword expansion). */
     suspend fun smartSearch(query: String, useAiExpansion: Boolean = false): List<SearchHit> =
         withContext(Dispatchers.IO) {

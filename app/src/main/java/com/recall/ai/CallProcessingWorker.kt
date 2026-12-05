@@ -35,6 +35,11 @@ class CallProcessingWorker(
             .onFailure { DiagLog.log("ai: worker foreground skipped (${it.javaClass.simpleName})") }
 
         val coordinator = applicationContext.app.aiCoordinator
+        if (runAttemptCount >= MAX_RUN_ATTEMPTS) {
+            DiagLog.log("ai: worker exceeded max attempts (attempt=$runAttemptCount, count=${recordingIds.size})")
+            coordinator.markInterruptedBatchFailed(recordingIds)
+            return Result.failure()
+        }
         return try {
             for ((index, id) in recordingIds.withIndex()) {
                 if (isStopped) break
@@ -104,5 +109,6 @@ class CallProcessingWorker(
 
         private const val CHANNEL_ID = "recall_ai_processing"
         private const val NOTIFICATION_ID = 4102
+        private const val MAX_RUN_ATTEMPTS = 3
     }
 }

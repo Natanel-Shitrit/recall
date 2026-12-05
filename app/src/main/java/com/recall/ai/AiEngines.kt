@@ -495,6 +495,7 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
                             timestampsSec = result.timestamps,
                             diarizationTurns = rawTurns,
                             windowOffsetMs = win.startMs,
+                            durationsSec = result.durations,
                         )
                         allSegments += windowSegments
                     }
@@ -571,6 +572,7 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
                     language = langArg,
                     task = "transcribe",
                     tailPaddings = 300,
+                    enableTokenTimestamps = true,
                     enableSegmentTimestamps = true,
                 ),
                 tokens = model.tokensPath,
@@ -620,6 +622,7 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
                                 timestampsSec = result.timestamps,
                                 diarizationTurns = rawTurns,
                                 windowOffsetMs = win.startMs,
+                                durationsSec = result.durations,
                             )
                         } else {
                             val audioPauses = AudioWindowSplitter.findPauseTimestampsMs(

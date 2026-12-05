@@ -59,10 +59,108 @@ object WhisperOutputParser {
 object SherpaTokenSegmenter {
     private val SENTENCE_END = setOf('.', '?', '!')
 
+    private data class TimedWord(
+        val text: String,
+        val startMs: Long,
+        val endMs: Long,
+        var speaker: Int = -1,
+    )
+
+    /**
+     * Aligns clean words from [cleanFull] onto token-level timestamps from `sherpa-onnx`.
+     *
+     * Important for Whisper + Hebrew: `sherpa-onnx` passes individual byte-level BPE tokens across
+     * JNI, so a 2-byte UTF-8 Hebrew letter split across two tokens can produce invalid UTF-8 /
+     * replacement chars in `tokens[i]`, whereas `result.text` (`cleanFull`) is concatenated in C++
+     * before UTF-8 conversion and is always intact. Extracting word-start timestamps from `tokens`
+     * (ASCII `' '` / SentencePiece `'▁'` prefixes are never split) and attaching them to the clean
+     * words from `cleanFull` keeps Hebrew text 100% lossless AND preserves any post-processing
+     * (`stripRepetitionLoops` / overlap dedup).
+     */
+    private fun alignWordsToTokenTimestamps(
+        cleanFull: String,
+        tokens: Array<String>,
+        timestampsSec: FloatArray,
+        durationsSec: FloatArray,
+        windowOffsetMs: Long,
+    ): List<TimedWord> {
+        val cleanWords = cleanFull.split(' ').filter { it.isNotEmpty() }
+        if (cleanWords.isEmpty()) return emptyList()
+        val count = minOf(tokens.size, timestampsSec.size)
+        if (count == 0) return emptyList()
+
+        // Group tokens into word-level [startMs, endMs] spans using space / '▁' boundaries.
+        val tokenSpans = ArrayList<Pair<Long, Long>>()
+        var spanStartMs = -1L
+        var spanEndMs = 0L
+
+        fun flushSpan(nextStartMs: Long?) {
+            if (spanStartMs >= 0L) {
+                val end = nextStartMs?.coerceAtLeast(spanStartMs + 40L) ?: spanEndMs.coerceAtLeast(spanStartMs + 120L)
+                tokenSpans += (windowOffsetMs + spanStartMs) to (windowOffsetMs + end)
+            }
+            spanStartMs = -1L
+            spanEndMs = 0L
+        }
+
+        for (i in 0 until count) {
+            val raw = tokens[i]
+            val tokMs = (timestampsSec[i] * 1000f).toLong().coerceAtLeast(0L)
+            val durMs = if (i < durationsSec.size && durationsSec[i] > 0f) {
+                (durationsSec[i] * 1000f).toLong()
+            } else {
+                0L
+            }
+            val startsNewWord = raw.startsWith('\u2581') || raw.startsWith(' ')
+            if (startsNewWord && spanStartMs >= 0L) {
+                flushSpan(tokMs.coerceAtLeast(spanEndMs))
+            }
+            // Note: even if a partial-byte UTF-8 token became empty or '\uFFFD' after JNI conversion,
+            // it still belongs to the current word and contributes its timestamp/duration.
+            val normalized = raw.replace('\u2581', ' ')
+            if (normalized.isBlank() && raw.isNotEmpty()) {
+                // Pure whitespace token: ends previous word without starting a new one.
+                if (spanStartMs >= 0L) flushSpan(tokMs)
+                continue
+            }
+            if (spanStartMs < 0L) spanStartMs = tokMs
+            spanEndMs = maxOf(spanEndMs, tokMs + durMs.coerceAtLeast(80L))
+        }
+        flushSpan(null)
+
+        if (tokenSpans.isEmpty()) {
+            val firstMs = windowOffsetMs + (timestampsSec[0] * 1000f).toLong().coerceAtLeast(0L)
+            val lastMs = windowOffsetMs + (timestampsSec[count - 1] * 1000f).toLong().coerceAtLeast(0L) + 250L
+            tokenSpans += firstMs to lastMs.coerceAtLeast(firstMs)
+        }
+
+        if (tokenSpans.size == cleanWords.size) {
+            return cleanWords.indices.map { i ->
+                val (s, e) = tokenSpans[i]
+                TimedWord(cleanWords[i], s, e)
+            }
+        }
+
+        // Counts differ slightly (e.g. multi-space token, punctuation, or repetition-loop trim):
+        // map monotonically onto the exact token-span timeline by proportional word index.
+        val out = ArrayList<TimedWord>(cleanWords.size)
+        val nWords = cleanWords.size
+        val nSpans = tokenSpans.size
+        for (i in 0 until nWords) {
+            val sIdx = ((i * nSpans) / nWords).coerceIn(0, nSpans - 1)
+            val eIdx = ((((i + 1) * nSpans) - 1) / nWords).coerceIn(sIdx, nSpans - 1)
+            val s = tokenSpans[sIdx].first
+            val e = tokenSpans[eIdx].second.coerceAtLeast(s)
+            out += TimedWord(cleanWords[i], s, e)
+        }
+        return out
+    }
+
     fun toSegments(
         fullText: String,
         tokens: Array<String>,
         timestampsSec: FloatArray,
+        durationsSec: FloatArray = FloatArray(0),
         maxSegmentMs: Long = 8_000L,
         pauseSplitMs: Long = 1_400L,
     ): List<TranscriptSegment> {
@@ -72,58 +170,48 @@ object SherpaTokenSegmenter {
             return listOf(TranscriptSegment(text = cleanFull, startMs = 0L, endMs = 0L))
         }
 
-        val count = minOf(tokens.size, timestampsSec.size)
+        val words = alignWordsToTokenTimestamps(cleanFull, tokens, timestampsSec, durationsSec, windowOffsetMs = 0L)
+        if (words.isEmpty()) return listOf(TranscriptSegment(cleanFull, 0L, 0L))
+
         val segments = ArrayList<TranscriptSegment>()
         val sb = StringBuilder()
-        var segStartMs = -1L
-        var lastTokenMs = 0L
+        var segStart = words[0].startMs
+        var segEnd = words[0].endMs
 
-        fun flush(endMs: Long) {
-            val text = sb.toString().replace(Regex("""\s+"""), " ").trim()
-            if (text.isNotEmpty()) {
-                val start = segStartMs.coerceAtLeast(0L)
-                segments += TranscriptSegment(text = text, startMs = start, endMs = endMs.coerceAtLeast(start))
+        fun flush() {
+            val t = sb.toString().trim()
+            if (t.isNotEmpty()) {
+                segments += TranscriptSegment(text = t, startMs = segStart, endMs = segEnd.coerceAtLeast(segStart))
             }
             sb.clear()
-            segStartMs = -1L
         }
 
-        for (i in 0 until count) {
-            val rawTok = tokens[i]
-            val tokMs = (timestampsSec[i] * 1000f).toLong().coerceAtLeast(0L)
-            if (segStartMs < 0L) {
-                segStartMs = tokMs
-            } else if (tokMs - lastTokenMs >= pauseSplitMs && sb.isNotEmpty()) {
-                flush(lastTokenMs)
-                segStartMs = tokMs
+        for (i in words.indices) {
+            val w = words[i]
+            val longPause = sb.isNotEmpty() && (w.startMs - segEnd >= pauseSplitMs)
+            val hitDuration = sb.isNotEmpty() && (w.startMs - segStart >= maxSegmentMs)
+            if (longPause || hitDuration) {
+                flush()
+                segStart = w.startMs
             }
-
-            // SentencePiece tokens often prefix word starts with U+2581 ('▁').
-            val normalized = rawTok.replace('\u2581', ' ')
-            sb.append(normalized)
-            lastTokenMs = tokMs
-
-            val trimmedTail = normalized.trimEnd()
-            val endsSentence = trimmedTail.isNotEmpty() && trimmedTail.last() in SENTENCE_END
-            val hitDurationLimit = tokMs - segStartMs >= maxSegmentMs && (normalized.startsWith(' ') || normalized.endsWith(' '))
-            if (endsSentence || hitDurationLimit) {
-                val nextMs = if (i + 1 < count) {
-                    (timestampsSec[i + 1] * 1000f).toLong().coerceAtLeast(tokMs)
-                } else {
-                    tokMs + 400L
-                }
-                flush(nextMs)
+            if (sb.isNotEmpty()) sb.append(' ')
+            sb.append(w.text)
+            segEnd = w.endMs
+            if (w.text.lastOrNull() in SENTENCE_END) {
+                flush()
+                if (i + 1 < words.size) segStart = words[i + 1].startMs
             }
         }
-        flush(lastTokenMs + 400L)
+        flush()
         return segments.ifEmpty { listOf(TranscriptSegment(cleanFull, 0L, 0L)) }
     }
 
     /**
-     * Word-level speaker alignment for token-timestamped ASR outputs (e.g. Hebrew Parakeet TDT 0.6B
-     * or cross-attention Whisper). Reconstructs words with exact timestamps, tags each word with the
-     * active [DiarizationTurn] at its midpoint, applies 1-word mid-sentence hysteresis so boundary
-     * jitter never splits a phrase, and groups consecutive same-speaker words into clean bubbles.
+     * Word-level speaker alignment for token-timestamped ASR outputs (e.g. cross-attention DTW
+     * Whisper or Parakeet TDT). Aligns clean words from [fullText] onto exact token timestamps,
+     * tags each word with the active [DiarizationTurn] at its midpoint, applies 1-word mid-sentence
+     * hysteresis so boundary jitter never splits a phrase, and groups consecutive same-speaker
+     * words into clean bubbles.
      */
     fun toSpeakerAttributedSegments(
         fullText: String,
@@ -131,11 +219,12 @@ object SherpaTokenSegmenter {
         timestampsSec: FloatArray,
         diarizationTurns: List<DiarizationTurn>,
         windowOffsetMs: Long = 0L,
+        durationsSec: FloatArray = FloatArray(0),
         maxSegmentMs: Long = 8_000L,
         pauseSplitMs: Long = 1_200L,
     ): List<TranscriptSegment> {
         if (diarizationTurns.isEmpty()) {
-            return toSegments(fullText, tokens, timestampsSec, maxSegmentMs, pauseSplitMs).map { seg ->
+            return toSegments(fullText, tokens, timestampsSec, durationsSec, maxSegmentMs, pauseSplitMs).map { seg ->
                 seg.copy(startMs = windowOffsetMs + seg.startMs, endMs = windowOffsetMs + seg.endMs)
             }
         }
@@ -146,39 +235,8 @@ object SherpaTokenSegmenter {
             return DiarizationTurnMerger.assignSpeakersToSegments(base, diarizationTurns)
         }
 
-        // Step 1: Reconstruct words with exact [startMs, endMs] from SentencePiece tokens.
-        val count = minOf(tokens.size, timestampsSec.size)
-        data class TimedWord(val text: String, val startMs: Long, val endMs: Long, var speaker: Int)
-        val words = ArrayList<TimedWord>()
-        val sb = StringBuilder()
-        var wordStartMs = -1L
-        var wordLastMs = 0L
-
-        fun flushWord(endMs: Long) {
-            val w = sb.toString().trim()
-            if (w.isNotEmpty()) {
-                val s = (windowOffsetMs + wordStartMs.coerceAtLeast(0L))
-                val e = (windowOffsetMs + endMs.coerceAtLeast(wordStartMs.coerceAtLeast(0L)))
-                words += TimedWord(w, s, e, speaker = -1)
-            }
-            sb.clear()
-            wordStartMs = -1L
-        }
-
-        for (i in 0 until count) {
-            val raw = tokens[i]
-            val tokMs = (timestampsSec[i] * 1000f).toLong().coerceAtLeast(0L)
-            val startsNewWord = raw.startsWith('\u2581') || raw.startsWith(' ')
-            if (startsNewWord && sb.isNotEmpty()) {
-                flushWord(tokMs.coerceAtLeast(wordLastMs + 80L))
-            }
-            val piece = raw.replace('\u2581', ' ').trimStart()
-            if (piece.isEmpty()) continue
-            if (wordStartMs < 0L) wordStartMs = tokMs
-            sb.append(piece)
-            wordLastMs = tokMs
-        }
-        flushWord(wordLastMs + 250L)
+        // Step 1: Align clean words from fullText onto exact [startMs, endMs] token timestamps.
+        val words = alignWordsToTokenTimestamps(cleanFull, tokens, timestampsSec, durationsSec, windowOffsetMs)
         if (words.isEmpty()) {
             val base = listOf(TranscriptSegment(cleanFull, windowOffsetMs, windowOffsetMs))
             return DiarizationTurnMerger.assignSpeakersToSegments(base, diarizationTurns)

@@ -510,4 +510,32 @@ class AiPipelineParsersTest {
         assertTrue("Expected overlap between long monologue windows", windows[1].startMs < windows[0].endMs)
         assertTrue(windows[1].endMs >= 31_000L)
     }
+
+    @Test
+    fun whisperByteLevelBpeSplitUtf8TokensPreserveIntactHebrewTextWithDtwTimestamps() {
+        // Simulates sherpa-onnx Whisper JNI output where a 2-byte UTF-8 Hebrew character split across
+        // two BPE tokens becomes U+FFFD in tokens[], while fullText remains intact Hebrew.
+        val tokens = arrayOf(" של", "\uFFFD", "\uFFFD", " דני", " כן", " תוד", "\uFFFD")
+        val timestamps = floatArrayOf(0.4f, 0.55f, 0.65f, 0.9f, 2.2f, 2.5f, 2.7f)
+        val durations = floatArrayOf(0.15f, 0.10f, 0.15f, 0.45f, 0.25f, 0.20f, 0.30f)
+        val turns = listOf(
+            DiarizationTurn(startMs = 1_300L, endMs = 2_800L, speaker = 0),
+            DiarizationTurn(startMs = 3_000L, endMs = 4_500L, speaker = 1),
+        )
+        val segs = SherpaTokenSegmenter.toSpeakerAttributedSegments(
+            fullText = "שלום דני כן תודה",
+            tokens = tokens,
+            timestampsSec = timestamps,
+            diarizationTurns = turns,
+            windowOffsetMs = 1_000L,
+            durationsSec = durations,
+        )
+        assertEquals(2, segs.size)
+        assertEquals(0, segs[0].speaker)
+        assertEquals("שלום דני", segs[0].text)
+        assertEquals(1_400L, segs[0].startMs)
+        assertEquals(1, segs[1].speaker)
+        assertEquals("כן תודה", segs[1].text)
+        assertEquals(3_200L, segs[1].startMs)
+    }
 }
