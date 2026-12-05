@@ -10,7 +10,7 @@ Only the `main` branch and latest release receive fixes.
 
 **Please do not open a public issue for a security or privacy problem.**
 
-Report it privately via the repository's [Security Advisories](https://github.com/Natanel-Shitrit/call-recorder/security/advisories) page. Include:
+Report it privately via the repository's [Security Advisories](https://github.com/Natanel-Shitrit/recall/security/advisories) page. Include:
 
 - what the problem is and its impact,
 - reproduction steps or proof of concept,

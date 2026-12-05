@@ -28,7 +28,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.CallRecorder">
+        android:theme="@style/Theme.Recall">
 
         <!-- Optional vendor GPU (OpenCL) & Google Tensor NPU (EdgeTPU / Tachyon) libraries for LiteRT-LM.
              All marked required="false" so the app runs identically on any Android device. -->

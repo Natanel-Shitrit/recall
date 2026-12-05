@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. **Do not attach call recordings**: they contain other people's voices and issues are public.
+        Thanks for reporting. **Do not attach real call recordings or personal phone numbers**: issues are public.
   - type: textarea
     id: what-happened
     attributes:
@@ -17,15 +17,14 @@ body:
     id: device
     attributes:
       label: Phone model
-      placeholder: Pixel 10 Pro
+      placeholder: Pixel 9 Pro XL
     validations:
       required: true
   - type: input
-    id: android
+    id: os
     attributes:
-      label: Android version
-      description: Include the manufacturer's skin if there is one (One UI, HyperOS, ...).
-      placeholder: Android 16
+      label: Android / GrapheneOS version
+      placeholder: GrapheneOS (Android 16 / 17)
     validations:
       required: true
   - type: input
@@ -33,34 +32,25 @@ body:
     attributes:
       label: App version
       description: The release you installed, or the commit you built from.
-      placeholder: "1.0"
+      placeholder: "2.0"
     validations:
       required: true
   - type: dropdown
-    id: call-type
+    id: area
     attributes:
-      label: Type of call
+      label: Area
       options:
-        - Phone call
-        - Internet call (WhatsApp, Signal, ...)
-        - Not related to a specific call
-    validations:
-      required: true
-  - type: dropdown
-    id: audio-route
-    attributes:
-      label: Audio route during the call
-      options:
-        - Earpiece
-        - Speakerphone
-        - Bluetooth headset
-        - Wired headset
-        - Not applicable
+        - Folder sync / GrapheneOS CallRecordings
+        - Audio playback / Info sheet
+        - On-device AI (transcription / diarization / summarization)
+        - Smart Search
+        - UI / Theme
+        - Other
     validations:
       required: true
   - type: textarea
     id: log
     attributes:
       label: Diagnostic log
-      description: Settings → Diagnostic log → Copy. It contains technical events only, no numbers or names, but read it before pasting.
+      description: Settings → Diagnostic log → Copy. It contains technical events only, no numbers, names, or transcripts, but review it before pasting.
       render: text
