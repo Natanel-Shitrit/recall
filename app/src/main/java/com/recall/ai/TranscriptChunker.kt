@@ -58,6 +58,7 @@ object WhisperOutputParser {
  */
 object SherpaTokenSegmenter {
     private val SENTENCE_END = setOf('.', '?', '!')
+    private val CLAUSE_END = setOf(',', ';', ':', '–', '—')
 
     private data class TimedWord(
         val text: String,
@@ -76,6 +77,10 @@ object SherpaTokenSegmenter {
      * (ASCII `' '` / SentencePiece `'▁'` prefixes are never split) and attaching them to the clean
      * words from `cleanFull` keeps Hebrew text 100% lossless AND preserves any post-processing
      * (`stripRepetitionLoops` / overlap dedup).
+     *
+     * Also caps each token's effective duration (`<= 450 ms`) and never stretches a word's `endMs`
+     * across an inter-turn silence gap to the next word's `startMs`, preventing the last word before
+     * a pause from drifting into the next speaker's diarization turn.
      */
     private fun alignWordsToTokenTimestamps(
         cleanFull: String,
@@ -96,7 +101,13 @@ object SherpaTokenSegmenter {
 
         fun flushSpan(nextStartMs: Long?) {
             if (spanStartMs >= 0L) {
-                val end = nextStartMs?.coerceAtLeast(spanStartMs + 40L) ?: spanEndMs.coerceAtLeast(spanStartMs + 120L)
+                val naturalEnd = spanEndMs.coerceAtLeast(spanStartMs + 120L)
+                // Never stretch a word across a silence gap to nextStartMs — only tighten if nextStartMs is earlier.
+                val end = if (nextStartMs != null) {
+                    minOf(naturalEnd, nextStartMs).coerceAtLeast(spanStartMs + 40L)
+                } else {
+                    naturalEnd
+                }
                 tokenSpans += (windowOffsetMs + spanStartMs) to (windowOffsetMs + end)
             }
             spanStartMs = -1L
@@ -106,14 +117,16 @@ object SherpaTokenSegmenter {
         for (i in 0 until count) {
             val raw = tokens[i]
             val tokMs = (timestampsSec[i] * 1000f).toLong().coerceAtLeast(0L)
+            // Cap single-token DTW duration at 450 ms because Whisper DTW assigns any inter-word
+            // silence gap to the preceding token's duration.
             val durMs = if (i < durationsSec.size && durationsSec[i] > 0f) {
-                (durationsSec[i] * 1000f).toLong()
+                (durationsSec[i] * 1000f).toLong().coerceIn(60L, 450L)
             } else {
-                0L
+                120L
             }
             val startsNewWord = raw.startsWith('\u2581') || raw.startsWith(' ')
             if (startsNewWord && spanStartMs >= 0L) {
-                flushSpan(tokMs.coerceAtLeast(spanEndMs))
+                flushSpan(tokMs)
             }
             // Note: even if a partial-byte UTF-8 token became empty or '\uFFFD' after JNI conversion,
             // it still belongs to the current word and contributes its timestamp/duration.
@@ -124,7 +137,7 @@ object SherpaTokenSegmenter {
                 continue
             }
             if (spanStartMs < 0L) spanStartMs = tokMs
-            spanEndMs = maxOf(spanEndMs, tokMs + durMs.coerceAtLeast(80L))
+            spanEndMs = maxOf(spanEndMs, tokMs + durMs)
         }
         flushSpan(null)
 
@@ -242,7 +255,8 @@ object SherpaTokenSegmenter {
             return DiarizationTurnMerger.assignSpeakersToSegments(base, diarizationTurns)
         }
 
-        // Step 2: Assign speaker to each word via diarization turn covering its midpoint.
+        // Step 2: Assign speaker to each word via overlap-weighted diarization turns (never firstOrNull,
+        // which biased toward the earlier speaker whenever adjacent turns touch or overlap slightly).
         // Build speakerMap from global sortedTurns order (NOT per-window word order!) so speaker IDs
         // never flip between Window 1 and Window 2 when a different speaker starts the next window.
         val sortedTurns = diarizationTurns.filter { it.endMs > it.startMs }.sortedBy { it.startMs }
@@ -251,16 +265,36 @@ object SherpaTokenSegmenter {
             speakerMap.getOrPut(t.speaker) { speakerMap.size }
         }
         for (w in words) {
-            val mid = (w.startMs + w.endMs) / 2L
-            val rawSp = sortedTurns.firstOrNull { mid in it.startMs..it.endMs }?.speaker
-                ?: sortedTurns.minByOrNull { t ->
+            val wStart = w.startMs
+            val wEnd = w.endMs.coerceAtLeast(wStart + 40L)
+            val mid = (wStart + wEnd) / 2L
+            val overlapByRaw = HashMap<Int, Long>()
+            for (t in sortedTurns) {
+                if (t.endMs <= wStart) continue
+                if (t.startMs >= wEnd) break
+                val ov = minOf(wEnd, t.endMs) - maxOf(wStart, t.startMs)
+                if (ov > 0L) {
+                    overlapByRaw[t.speaker] = (overlapByRaw[t.speaker] ?: 0L) + ov
+                }
+            }
+            val rawSp = if (overlapByRaw.isNotEmpty()) {
+                overlapByRaw.maxByOrNull { (sp, dur) ->
+                    // Tie-break equal overlap by turn whose interior is closer to word midpoint.
+                    val interiorBonus = sortedTurns
+                        .filter { it.speaker == sp && mid in it.startMs..it.endMs }
+                        .maxOfOrNull { minOf(mid - it.startMs, it.endMs - mid) }
+                        ?: 0L
+                    dur * 1_000L + interiorBonus.coerceAtMost(999L)
+                }?.key ?: 0
+            } else {
+                sortedTurns.minByOrNull { t ->
                     when {
                         mid < t.startMs -> t.startMs - mid
                         mid > t.endMs -> mid - t.endMs
                         else -> 0L
                     }
-                }?.speaker
-                ?: 0
+                }?.speaker ?: 0
+            }
             w.speaker = speakerMap.getOrPut(rawSp) { speakerMap.size }
         }
 
@@ -271,13 +305,19 @@ object SherpaTokenSegmenter {
             val next = words[i + 1]
             if (prev.speaker == next.speaker && cur.speaker != prev.speaker) {
                 val prevEndedSentence = prev.text.lastOrNull() in SENTENCE_END
+                val curEndedSentence = cur.text.lastOrNull() in SENTENCE_END
                 val gapBefore = cur.startMs - prev.endMs
                 val gapAfter = next.startMs - cur.endMs
-                if (!prevEndedSentence && gapBefore < 350L && gapAfter < 350L) {
+                if (!prevEndedSentence && !curEndedSentence && gapBefore < 350L && gapAfter < 350L) {
                     cur.speaker = prev.speaker
                 }
             }
         }
+
+        // Step 3.5: Snap speaker transitions to nearby sentence/clause/pause boundaries (within
+        // +/- 2 words and +/- 700 ms) to absorb Whisper DTW + diarization edge jitter so neither
+        // the start nor the end of an adjacent speaker's sentence bleeds into the other speaker.
+        snapSpeakerTransitionsToBoundaries(words)
 
         // Step 4: Group consecutive same-speaker words into clean sentence/phrase segments,
         // and detect simultaneous overlapping speakers from powerset diarization turns.
@@ -344,6 +384,103 @@ object SherpaTokenSegmenter {
         }
         flushSeg()
         return segments
+    }
+
+    /**
+     * Adjusts each speaker-change boundary `k` (between `words[k - 1]` and `words[k]`) by at most
+     * ±2 words (and ±700 ms) onto a much stronger natural boundary (sentence end `.?!`, clause
+     * punctuation `,;:`, or an inter-word pause `>= 180 ms`), without crossing adjacent transitions
+     * or collapsing an entire turn. Fixes boundary word bleeding in both directions when two
+     * speakers talk closely back-to-back.
+     */
+    private fun snapSpeakerTransitionsToBoundaries(words: List<TimedWord>) {
+        if (words.size < 3) return
+        val maxShiftWords = 2
+        val maxShiftMs = 700L
+
+        // Find current transition indices (where words[k - 1].speaker != words[k].speaker).
+        val transitions = ArrayList<Int>()
+        for (k in 1 until words.size) {
+            if (words[k].speaker != words[k - 1].speaker) transitions += k
+        }
+        if (transitions.isEmpty()) return
+
+        fun boundaryScore(splitIdx: Int): Double {
+            val left = words[splitIdx - 1]
+            val right = words[splitIdx]
+            val lastChar = left.text.lastOrNull()
+            var score = when {
+                lastChar in SENTENCE_END -> 100.0
+                lastChar in CLAUSE_END -> 35.0
+                else -> 0.0
+            }
+            val gapMs = (right.startMs - left.endMs).coerceAtLeast(0L)
+            if (gapMs >= 180L) {
+                score += minOf(45.0, (gapMs - 100L) / 10.0)
+            }
+            return score
+        }
+
+        // Snapshot original run boundaries so each transition stays strictly inside its own two runs.
+        for (tIdx in transitions.indices) {
+            val k = transitions[tIdx]
+            val prevRunStart = if (tIdx > 0) transitions[tIdx - 1] else 0
+            val nextRunEnd = if (tIdx + 1 < transitions.size) transitions[tIdx + 1] else words.size
+            val prevSpeaker = words[k - 1].speaker
+            val nextSpeaker = words[k].speaker
+            if (prevSpeaker == nextSpeaker) continue
+
+            // If k is already right on a sentence boundary, leave it untouched.
+            if (words[k - 1].text.lastOrNull() in SENTENCE_END) continue
+
+            val kTimeMs = words[k].startMs
+            val curScore = boundaryScore(k)
+            val lo = maxOf(prevRunStart + 1, k - maxShiftWords)
+            val hi = minOf(nextRunEnd - 1, k + maxShiftWords)
+
+            var bestIdx = k
+            var bestEffective = curScore
+            for (cand in lo..hi) {
+                if (cand == k) continue
+                val timeDelta = kotlin.math.abs(words[cand].startMs - kTimeMs)
+                if (timeDelta > maxShiftMs) continue
+                // Never jump past an intermediate sentence end between k and cand.
+                val crossesSentence = if (cand < k) {
+                    (cand until k - 1).any { words[it].text.lastOrNull() in SENTENCE_END }
+                } else {
+                    (k until cand - 1).any { words[it].text.lastOrNull() in SENTENCE_END }
+                }
+                if (crossesSentence) continue
+
+                val wordPenalty = kotlin.math.abs(cand - k) * 6.0
+                val effective = boundaryScore(cand) - wordPenalty
+                if (effective > bestEffective + 15.0) {
+                    bestEffective = effective
+                    bestIdx = cand
+                }
+            }
+
+            if (bestIdx < k) {
+                // Earlier speaker bled onto the start of next speaker's sentence -> shift [bestIdx..k-1] to nextSpeaker.
+                for (i in bestIdx until k) words[i].speaker = nextSpeaker
+                transitions[tIdx] = bestIdx
+            } else if (bestIdx > k) {
+                // Next speaker stole the end of previous speaker's sentence -> shift [k..bestIdx-1] to prevSpeaker.
+                for (i in k until bestIdx) words[i].speaker = prevSpeaker
+                transitions[tIdx] = bestIdx
+            } else {
+                // Window-edge guard: if a single dangling word at the very start or end of a window
+                // was split off mid-sentence with no pause, attach it to the continuing sentence.
+                val gapAtK = (words[k].startMs - words[k - 1].endMs).coerceAtLeast(0L)
+                if (tIdx == 0 && k == 1 && nextRunEnd >= 3 && gapAtK < 250L && words[0].text.lastOrNull() !in CLAUSE_END) {
+                    words[0].speaker = nextSpeaker
+                    transitions[tIdx] = 0
+                } else if (tIdx == transitions.lastIndex && k == words.size - 1 && (k - prevRunStart) >= 2 && gapAtK < 250L) {
+                    words[k].speaker = prevSpeaker
+                    transitions[tIdx] = words.size
+                }
+            }
+        }
     }
 }
 

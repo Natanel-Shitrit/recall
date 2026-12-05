@@ -609,6 +609,65 @@ class AiPipelineParsersTest {
         assertTrue("Expected Speaker 0 detected as overlapping", segs.any { 0 in it.overlapSpeakers })
     }
 
+    @Test
+    fun boundarySnappingFixesStartAndEndWordBleedingBetweenCloseSpeakers() {
+        // Scenario 1: Speaker 1 finishes "טוב הבנתי." at 2.0s; Speaker 2 starts "אז ניפגש מחר." at 2.1s,
+        // but diarization boundary is 300ms late (2.4s) so "אז" initially lands in Speaker 1.
+        val turnsLateBoundary = listOf(
+            DiarizationTurn(startMs = 0L, endMs = 2_400L, speaker = 0),
+            DiarizationTurn(startMs = 2_400L, endMs = 4_500L, speaker = 1),
+        )
+        val segs1 = SherpaTokenSegmenter.toSpeakerAttributedSegments(
+            fullText = "טוב הבנתי. אז ניפגש מחר.",
+            tokens = arrayOf(" טוב", " הבנתי.", " אז", " ניפגש", " מחר."),
+            timestampsSec = floatArrayOf(0.5f, 1.4f, 2.1f, 2.5f, 3.1f),
+            durationsSec = floatArrayOf(0.4f, 0.4f, 0.25f, 0.4f, 0.4f),
+            diarizationTurns = turnsLateBoundary,
+        )
+        assertEquals(2, segs1.size)
+        assertEquals(0, segs1[0].speaker)
+        assertEquals("טוב הבנתי.", segs1[0].text)
+        assertEquals(1, segs1[1].speaker)
+        assertEquals("אז ניפגש מחר.", segs1[1].text)
+
+        // Scenario 2: Speaker 2 finishes "אז ניפגש מחר." at 3.8s; Speaker 1 replies "סגור תודה." at 3.9s,
+        // but diarization boundary is 300ms early (3.4s) so "מחר." initially lands in Speaker 1.
+        val turnsEarlyBoundary = listOf(
+            DiarizationTurn(startMs = 0L, endMs = 3_400L, speaker = 1),
+            DiarizationTurn(startMs = 3_400L, endMs = 5_500L, speaker = 0),
+        )
+        val segs2 = SherpaTokenSegmenter.toSpeakerAttributedSegments(
+            fullText = "אז ניפגש מחר. סגור תודה.",
+            tokens = arrayOf(" אז", " ניפגש", " מחר.", " סגור", " תודה."),
+            timestampsSec = floatArrayOf(1.5f, 2.3f, 3.5f, 4.0f, 4.6f),
+            durationsSec = floatArrayOf(0.4f, 0.4f, 0.3f, 0.4f, 0.4f),
+            diarizationTurns = turnsEarlyBoundary,
+        )
+        assertEquals(2, segs2.size)
+        assertEquals("אז ניפגש מחר.", segs2[0].text)
+        assertEquals("סגור תודה.", segs2[1].text)
+        assertTrue(segs2[0].speaker != segs2[1].speaker)
+
+        // Scenario 3: Inter-turn pause in Whisper DTW duration (1.2s) must NOT stretch Speaker 0's last
+        // word across the pause into Speaker 1's turn.
+        val turnsWithPause = listOf(
+            DiarizationTurn(startMs = 0L, endMs = 2_200L, speaker = 0),
+            DiarizationTurn(startMs = 2_600L, endMs = 5_000L, speaker = 1),
+        )
+        val segs3 = SherpaTokenSegmenter.toSpeakerAttributedSegments(
+            fullText = "בסדר גמור שלום לך",
+            tokens = arrayOf(" בסדר", " גמור", " שלום", " לך"),
+            timestampsSec = floatArrayOf(0.8f, 1.7f, 3.0f, 3.5f),
+            durationsSec = floatArrayOf(0.4f, 1.3f, 0.4f, 0.4f), // 1.3s DTW gap on "גמור"
+            diarizationTurns = turnsWithPause,
+        )
+        assertEquals(2, segs3.size)
+        assertEquals(0, segs3[0].speaker)
+        assertEquals("בסדר גמור", segs3[0].text)
+        assertEquals(1, segs3[1].speaker)
+        assertEquals("שלום לך", segs3[1].text)
+    }
+
     private fun rms(samples: FloatArray, start: Int, end: Int): Double {
         var sumSq = 0.0
         for (i in start until end) sumSq += samples[i].toDouble() * samples[i].toDouble()
