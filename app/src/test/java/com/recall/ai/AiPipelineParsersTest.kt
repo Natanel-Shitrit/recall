@@ -4,12 +4,17 @@ import com.recall.data.SegmentJson
 import com.recall.data.TranscriptSegment
 import com.recall.data.VectorCodec
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 class AiPipelineParsersTest {
 
@@ -253,5 +258,199 @@ class AiPipelineParsersTest {
         )
         assertEquals("מתי", text.substring(target.wordStartChar, target.wordEndChar))
         assertTrue("Expected seekMs near ~13.8s, got ${target.seekMs}", target.seekMs in 13_000L..15_000L)
+    }
+
+    @Test
+    fun statefulSincResamplerEliminatesAliasingAndMatchesStreamingChunks() {
+        // 12 kHz tone at 48 kHz sample rate (above 16 kHz Nyquist = 8 kHz): anti-aliased resampler
+        // must attenuate it heavily instead of folding it back as an audible 4 kHz alias.
+        val sr = 48_000
+        val input48k = ShortArray(sr / 2) { i ->
+            (sin(2.0 * PI * 12_000.0 * i / sr) * 16_000.0).toInt().toShort()
+        }
+        val singleShot = PcmResampler.resampleTo16k(input48k, sr)
+        // Skip first/last 50 samples of edge transient
+        var sumSq = 0.0
+        for (i in 50 until singleShot.size - 50) {
+            val v = singleShot[i].toDouble()
+            sumSq += v * v
+        }
+        val rmsAlias = sqrt(sumSq / (singleShot.size - 100))
+        assertTrue("Expected >35 dB alias attenuation, got RMS=$rmsAlias", rmsAlias < 300.0)
+
+        // Streaming across small MediaCodec-sized chunks (e.g. 960 samples = 20 ms) must match single-shot output.
+        val voice48k = ShortArray(4800) { i ->
+            (sin(2.0 * PI * 1_000.0 * i / sr) * 12_000.0).toInt().toShort()
+        }
+        val expected = PcmResampler.resampleTo16k(voice48k, sr)
+        val streaming = StatefulSincResampler(sr, 16_000)
+        val streamedOut = ArrayList<Short>()
+        var offset = 0
+        while (offset < voice48k.size) {
+            val chunk = voice48k.copyOfRange(offset, minOf(voice48k.size, offset + 960))
+            streaming.process(chunk).forEach { streamedOut += it }
+            offset += 960
+        }
+        streaming.flush().forEach { streamedOut += it }
+        assertEquals(expected.size, streamedOut.size)
+        for (i in expected.indices) {
+            assertTrue("Sample mismatch at $i: ${expected[i]} vs ${streamedOut[i]}", abs(expected[i] - streamedOut[i]) <= 1)
+        }
+    }
+
+    @Test
+    fun telephonyAudioConditionerBoostsQuietVoiceWithoutAmplifyingSilenceOrDc() {
+        val sr = 16_000
+        val conditioner = TelephonyAudioConditioner(sr)
+
+        // 0.5 s of near-silence with DC offset -> DC removed, silence NOT amplified into loud hiss.
+        val silenceWithDc = FloatArray(sr / 2) { 0.02f }
+        conditioner.processInPlace(silenceWithDc)
+        var tailDc = 0.0
+        for (i in (sr / 4) until silenceWithDc.size) tailDc += abs(silenceWithDc[i].toDouble())
+        val avgTail = tailDc / (sr / 4)
+        assertTrue("Expected DC offset stripped, got avgTail=$avgTail", avgTail < 0.004)
+
+        // 1.0 s of quiet far-end voice (1 kHz sine at -30 dBFS = ~0.0316 amplitude) -> boosted meaningfully.
+        val quietVoice = FloatArray(sr) { i -> (sin(2.0 * PI * 1_000.0 * i / sr) * 0.0316).toFloat() }
+        conditioner.processInPlace(quietVoice)
+        var quietOutSumSq = 0.0
+        for (i in (sr / 2) until quietVoice.size) {
+            val v = quietVoice[i].toDouble()
+            quietOutSumSq += v * v
+        }
+        val boostedRms = sqrt(quietOutSumSq / (sr / 2))
+        // Input RMS is 0.0316 / sqrt(2) ~= 0.0223; expect meaningful AGC lift (at least 1.8x louder).
+        assertTrue("Expected quiet far-end voice lifted, got RMS=$boostedRms", boostedRms > 0.045)
+    }
+
+    @Test
+    fun summaryLanguageResolverPromptBuilderAndValidatorEnforceConsistency() {
+        // Israeli Hebrew call peppered with English tech terms still resolves to HEBREW in "auto" mode.
+        val hebrish = "שלום, דיברנו על ה-API של Zoom וה-PDF שנשלח מחר בבוקר."
+        assertEquals(SummaryLanguage.HEBREW, SummaryLanguageResolver.resolve("auto", hebrish, sttLanguageHint = "he"))
+        assertEquals(SummaryLanguage.ENGLISH, SummaryLanguageResolver.resolve("en", hebrish, sttLanguageHint = "he"))
+        assertEquals(SummaryLanguage.HEBREW, SummaryLanguageResolver.resolve("he", "Hello John, let's meet Friday.", sttLanguageHint = "en"))
+
+        val segs = listOf(
+            TranscriptSegment("שלום דני, מתי הפגישה?", 0L, 2_000L, speaker = 0),
+            TranscriptSegment("מחר בשעה עשר.", 2_100L, 4_000L, speaker = 1),
+        )
+        val bundle = SummaryPromptBuilder.build(
+            segments = segs,
+            fallbackTranscript = "שלום דני",
+            callTitle = "CallRecording_20260512_100000",
+            detectedLanguage = "he",
+            summaryLanguageSetting = "auto",
+        )
+        assertEquals(SummaryLanguage.HEBREW, bundle.language)
+        assertTrue(bundle.userPrompt.contains("דובר 1:"))
+        assertTrue(bundle.userPrompt.contains("דובר 2:"))
+        assertFalse(bundle.userPrompt.contains("Speaker 1"))
+        assertFalse(bundle.userPrompt.contains("CallRecording_"))
+        assertEquals("סיכום: ", bundle.assistantPrefill)
+
+        // Validator accepts pure Hebrew (even with English acronym) and rejects English or mixed-language bullets.
+        assertTrue(
+            SummaryLanguageValidator.matches(
+                SummaryResult("דני אישר שהפגישה ב-Zoom תתקיים מחר בשעה עשר.", listOf("לשלוח קובץ PDF לפני הפגישה")),
+                SummaryLanguage.HEBREW,
+            )
+        )
+        assertFalse(
+            SummaryLanguageValidator.matches(
+                SummaryResult("Danny confirmed the meeting tomorrow at 10am.", listOf("Send the PDF before the call")),
+                SummaryLanguage.HEBREW,
+            )
+        )
+        assertFalse(
+            SummaryLanguageValidator.matches(
+                SummaryResult("דני אישר את הפגישה למחר.", listOf("Send contract before noon", "Confirm budget with team")),
+                SummaryLanguage.HEBREW,
+            )
+        )
+
+        // Expanded Hebrew headers + stripping conversational preamble before "סיכום השיחה:".
+        val rawWithPreamble = """
+            להלן סיכום השיחה:
+            **סיכום השיחה:**
+            תואמה פגישה למחר בעשר בבוקר.
+            **נקודות מפתח:**
+            - להביא את המסמכים החתומים
+            - משימה: לאשר הגעה בהודעה
+        """.trimIndent()
+        val parsed = SummaryParser.parse(rawWithPreamble)
+        assertEquals("תואמה פגישה למחר בעשר בבוקר.", parsed.summary)
+        assertEquals(2, parsed.keyPoints.size)
+    }
+
+    @Test
+    fun speakerClusterConsolidatorAbsorbsEchoBlipsWhilePreservingThirdSpeakerphoneVoice() {
+        // 3 orthogonal unit voiceprints: Speaker A = [1,0,0], Speaker B = [0,1,0], Speaker C (speakerphone) = [0,0,1].
+        val embA = floatArrayOf(1f, 0f, 0f)
+        val embA2 = floatArrayOf(0.92f, 0.25f, 0.1f) // Slight cellular drift of Speaker A (cosine ~0.95)
+        val embB = floatArrayOf(0f, 1f, 0f)
+        val embBEcho = floatArrayOf(0.25f, 0.90f, 0.1f) // Short noisy echo of Speaker B
+        val embC = floatArrayOf(0f, 0f, 1f) // Distinct 3rd voice on speakerphone (cosine 0.0 to A and B!)
+
+        val rawTurns = listOf(
+            DiarizationTurn(0L, 3_000L, speaker = 0),      // A (major)
+            DiarizationTurn(3_200L, 6_500L, speaker = 1),  // B (major)
+            DiarizationTurn(6_700L, 9_200L, speaker = 4),  // Over-split A2 -> should merge with A
+            DiarizationTurn(9_500L, 10_300L, speaker = 5), // Short 0.8s echo of B -> should absorb into B
+            DiarizationTurn(10_800L, 12_200L, speaker = 6),// Distinct 1.4s 3rd speaker C -> MUST stay independent!
+        )
+        val embeddings = mapOf(
+            0 to embA,
+            1 to embB,
+            2 to embA2,
+            3 to embBEcho,
+            4 to embC,
+        )
+        val consolidated = SpeakerClusterConsolidator.consolidate(
+            rawTurns = rawTurns,
+            turnEmbeddings = embeddings,
+            mergeSimThreshold = 0.58f,
+        )
+        val uniqueSpeakers = consolidated.map { it.speaker }.distinct()
+        assertEquals("Expected 3 real speakers (A, B, C) with over-splits absorbed", 3, uniqueSpeakers.size)
+        // Turn 0 and Turn 2 belong to Speaker 0 (A)
+        assertEquals(0, consolidated[0].speaker)
+        assertEquals(0, consolidated[2].speaker)
+        // Turn 1 and Turn 3 belong to Speaker 1 (B)
+        assertEquals(1, consolidated[1].speaker)
+        assertEquals(1, consolidated[3].speaker)
+        // Turn 4 belongs to Speaker 2 (distinct 3rd speakerphone voice C)
+        assertEquals(2, consolidated[4].speaker)
+    }
+
+    @Test
+    fun diarizationAlignmentPreservesShortHebrewRepliesAndSplitsMultiSpeakerSegments() {
+        // 1. Short Hebrew reply "כן." must NOT be swallowed into the previous sentence.
+        val split = SentenceSegmentSplitter.splitWindowText(
+            text = "האם אפשר להגיע מחר בשעה תשע? כן. מעולה ניפגש.",
+            startMs = 0L,
+            endMs = 9_000L,
+            activeSpans = listOf(3_000L to 5_500L, 6_000L to 6_800L, 7_000L to 9_000L),
+        )
+        assertEquals(3, split.size)
+        assertEquals("כן.", split[1].text)
+        // Leading 3s of silence should be skipped so first segment starts at active speech (3_000ms).
+        assertEquals(3_000L, split[0].startMs)
+
+        // 2. A single segment spanning two speakers must be split cleanly into 2 speaker-attributed segments.
+        val turns = listOf(
+            DiarizationTurn(0L, 3_000L, speaker = 0),
+            DiarizationTurn(3_100L, 6_000L, speaker = 1),
+        )
+        val combinedSeg = listOf(
+            TranscriptSegment("שלום דני, מתי הרכב מוכן? אפשר להגיע מחר בשעה עשר", 0L, 6_000L)
+        )
+        val assigned = DiarizationTurnMerger.assignSpeakersToSegments(combinedSeg, turns)
+        assertEquals(2, assigned.size)
+        assertEquals(0, assigned[0].speaker)
+        assertEquals(1, assigned[1].speaker)
+        assertTrue(assigned[0].text.contains("שלום"))
+        assertTrue(assigned[1].text.contains("מחר"))
     }
 }

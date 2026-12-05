@@ -382,6 +382,7 @@ class CallProcessingCoordinator(
             }
             var transcript = if (force) "" else rec.transcript.orEmpty()
             var segments = if (force) emptyList() else rec.segments
+            var detectedLanguage: String? = if (force) null else rec.language
 
             // Stage 1: Audio decode + optional Diarization + Speech-to-Text (0% -> 72%)
             val hasLlm = cfg.llmModelPath?.takeIf { File(it).exists() } != null
@@ -424,6 +425,7 @@ class CallProcessingCoordinator(
 
                     transcript = out.fullText
                     segments = out.segments
+                    detectedLanguage = out.language
                     store.saveTranscript(recordingId, transcript, segments, out.language)
                     DiagLog.log("ai: stt done (id=$recordingId, segments=${segments.size})")
                 } finally {
@@ -449,19 +451,14 @@ class CallProcessingCoordinator(
                     detail = "Summarizing call & key points…",
                     progress = (sttWeight + 0.05f).coerceAtMost(0.88f),
                 )
-                val summaryInput = if (segments.any { it.speaker != null }) {
-                    segments.joinToString("\n") { seg ->
-                        val prefix = seg.speaker?.let { "Speaker ${it + 1}: " }.orEmpty()
-                        "$prefix${seg.text}"
-                    }
-                } else {
-                    transcript
-                }
                 val summary = summarizationEngine.summarize(
-                    transcript = summaryInput,
+                    transcript = transcript,
                     callTitle = rec.title,
                     modelPath = llmPath,
                     backendPreference = cfg.llmBackend,
+                    segments = segments,
+                    detectedLanguage = detectedLanguage,
+                    summaryLanguageSetting = cfg.summaryLanguage,
                 )
                 currentCoroutineContext().ensureActive()
                 if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext

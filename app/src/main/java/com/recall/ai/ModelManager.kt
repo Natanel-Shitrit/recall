@@ -86,9 +86,18 @@ object ModelFormatDetector {
         }
 
         val encoder = pick { it.lowercase().endsWith(".onnx") && it.lowercase().contains("encoder") }
-        val decoder = pick { it.lowercase().endsWith(".onnx") && it.lowercase().contains("decoder") }
         val joiner = pick { it.lowercase().endsWith(".onnx") && it.lowercase().contains("joiner") }
         val tokens = pick { it.lowercase().endsWith(".txt") && it.lowercase().contains("tokens") }
+        val decoderMatches = filesInDirectory.filter { it.lowercase().endsWith(".onnx") && it.lowercase().contains("decoder") }
+        val decoder = if (joiner != null) {
+            // Transducer (Parakeet): prefer INT8 decoder.
+            decoderMatches.firstOrNull { it.lowercase().contains("int8") } ?: decoderMatches.firstOrNull()
+        } else {
+            // Whisper: prefer FP16/FP32 decoder over dynamic INT8 when both exist (much sharper 4-layer turbo logits).
+            decoderMatches.firstOrNull { it.lowercase().contains("fp16") }
+                ?: decoderMatches.firstOrNull { !it.lowercase().contains("int8") }
+                ?: decoderMatches.firstOrNull()
+        }
 
         if (encoder != null && decoder != null && joiner != null && tokens != null) {
             return SttModelDescriptor.SherpaParakeet(
@@ -112,7 +121,8 @@ object ModelFormatDetector {
 
     /**
      * Inspects a folder for a `sherpa-onnx` offline speaker diarization bundle consisting of
-     * a pyannote segmentation `.onnx` model + a speaker embedding `.onnx` model (e.g. 3D-Speaker / WeSpeaker).
+     * a segmentation `.onnx` model (reverb-diarization-v1 / pyannote) + a speaker embedding `.onnx`
+     * model (TitaNet-Large / WeSpeaker / 3D-Speaker). Prefers FP32 over INT8 for accuracy.
      */
     fun detectDiarizationModel(
         rootPath: String,
@@ -123,9 +133,9 @@ object ModelFormatDetector {
         val onnxFiles = filesInDirectory.filter { it.lowercase().endsWith(".onnx") }
         if (onnxFiles.size < 2) return null
 
-        fun pickPreferInt8(candidates: List<String>): String? {
+        fun pickPreferFp32(candidates: List<String>): String? {
             if (candidates.isEmpty()) return null
-            return candidates.firstOrNull { it.lowercase().contains("int8") } ?: candidates.first()
+            return candidates.firstOrNull { !it.lowercase().contains("int8") } ?: candidates.first()
         }
 
         val segCandidates = onnxFiles.filter { name ->
@@ -137,13 +147,13 @@ object ModelFormatDetector {
             val l = name.lowercase()
             l.contains("embed") || l.contains("speaker") || l.contains("eres2net") ||
                 l.contains("wespeaker") || l.contains("campplus") || l.contains("ecapa") ||
-                l.contains("titanet") || l.contains("3dspeaker")
+                l.contains("titanet") || l.contains("3dspeaker") || l.contains("resnet")
         }
 
-        val seg = pickPreferInt8(segCandidates)
-            ?: pickPreferInt8(onnxFiles.filterNot { it in embedCandidates })
-        val embed = pickPreferInt8(embedCandidates.filterNot { it == seg })
-            ?: pickPreferInt8(onnxFiles.filterNot { it == seg })
+        val seg = pickPreferFp32(segCandidates)
+            ?: pickPreferFp32(onnxFiles.filterNot { it in embedCandidates })
+        val embed = pickPreferFp32(embedCandidates.filterNot { it == seg })
+            ?: pickPreferFp32(onnxFiles.filterNot { it == seg })
 
         if (seg == null || embed == null || seg == embed) return null
         // Guard against misclassifying a Whisper/Parakeet folder (encoder + decoder).
@@ -156,6 +166,17 @@ object ModelFormatDetector {
             segmentationPath = joinPath(trimmed, seg),
             embeddingPath = joinPath(trimmed, embed),
         )
+    }
+
+    /** Model-calibrated cosine similarity threshold for Stage-2 AHC speaker consolidation. */
+    fun recommendedDiarizationMergeSimilarity(embeddingPath: String): Float {
+        val lower = embeddingPath.lowercase()
+        return when {
+            lower.contains("titanet") -> 0.58f
+            lower.contains("resnet293") -> 0.52f
+            lower.contains("wespeaker") || lower.contains("resnet34") -> 0.55f
+            else -> 0.55f
+        }
     }
 
     /**
@@ -355,14 +376,14 @@ class ModelManager(context: Context) {
             }
 
             val names = entries.map { it.second }
-            val hasInt8Seg = names.any {
+            val hasFp32Seg = names.any {
                 val l = it.lowercase()
-                l.contains("int8") && (l.contains("seg") || l.contains("pyannote") || l == "model.int8.onnx")
+                !l.contains("int8") && (l.contains("seg") || l.contains("pyannote") || l.contains("reverb") || l == "model.onnx")
             }
 
             for ((docId, name) in entries) {
                 val l = name.lowercase()
-                if (hasInt8Seg && !l.contains("int8") && (l.contains("seg") || l.contains("pyannote") || l == "model.onnx")) {
+                if (hasFp32Seg && l.contains("int8") && (l.contains("seg") || l.contains("pyannote") || l.contains("reverb") || l == "model.int8.onnx")) {
                     continue
                 }
                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
