@@ -24,10 +24,10 @@
                     android:startY="28.5"
                     android:type="linear">
                     <item
-                        android:color="#FFFFFFFF"
+                        android:color="#FFF6F9F9"
                         android:offset="0" />
                     <item
-                        android:color="#FF99F6E4"
+                        android:color="#FFCBE4E1"
                         android:offset="1" />
                 </gradient>
             </aapt:attr>
@@ -37,30 +37,30 @@
         <path
             android:fillColor="#00000000"
             android:pathData="M64,64 L75.5,75.5"
-            android:strokeColor="#FF5EEAD4"
+            android:strokeColor="#FF9BC7C3"
             android:strokeLineCap="round"
             android:strokeWidth="6.2" />
 
         <!-- Audio waveform bars centered inside ring -->
         <path
-            android:fillColor="#FF67E8F9"
+            android:fillColor="#FFB4C8E2"
             android:pathData="M35.6,46.8 A1.8,1.8 0 0,1 39.2,46.8 V51.2 A1.8,1.8 0 0,1 35.6,51.2 Z" />
         <path
-            android:fillColor="#FFFFFFFF"
+            android:fillColor="#FFF6F9F9"
             android:pathData="M41.4,42.3 A1.8,1.8 0 0,1 45.0,42.3 V55.7 A1.8,1.8 0 0,1 41.4,55.7 Z" />
         <path
-            android:fillColor="#FFFFFFFF"
+            android:fillColor="#FFF6F9F9"
             android:pathData="M47.2,38.3 A1.8,1.8 0 0,1 50.8,38.3 V59.7 A1.8,1.8 0 0,1 47.2,59.7 Z" />
         <path
-            android:fillColor="#FFFFFFFF"
+            android:fillColor="#FFF6F9F9"
             android:pathData="M53.0,43.3 A1.8,1.8 0 0,1 56.6,43.3 V54.7 A1.8,1.8 0 0,1 53.0,54.7 Z" />
         <path
-            android:fillColor="#FF67E8F9"
+            android:fillColor="#FFB4C8E2"
             android:pathData="M58.8,47.3 A1.8,1.8 0 0,1 62.4,47.3 V50.7 A1.8,1.8 0 0,1 58.8,50.7 Z" />
 
         <!-- AI sparkle -->
         <path
-            android:fillColor="#FFA5F3FC"
+            android:fillColor="#FFD4E3F6"
             android:pathData="M74,25.5 L75.7,30.3 L80.5,32 L75.7,33.7 L74,38.5 L72.3,33.7 L67.5,32 L72.3,30.3 Z" />
     </group>
 </vector>

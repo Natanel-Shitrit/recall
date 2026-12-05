@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please check the out-of-scope list in [CONTRIBUTING.md](https://github.com/joroizin/call-recorder/blob/main/CONTRIBUTING.md#suggest-a-feature) first. In particular, the app will not gain network access.
+        Please check the out-of-scope list in [CONTRIBUTING.md](https://github.com/Natanel-Shitrit/recall/blob/main/CONTRIBUTING.md#suggest-a-feature) first. In particular, Recall will not gain network access.
   - type: textarea
     id: problem
     attributes:

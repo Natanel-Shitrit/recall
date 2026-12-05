@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.CallRecorder" parent="android:Theme.Material.Light.NoActionBar">
+    <style name="Theme.Recall" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
-    <color name="launcher_background">#0B3B49</color>
+    <color name="launcher_background">#233D3E</color>
 </resources>

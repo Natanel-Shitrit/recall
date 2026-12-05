@@ -25,5 +25,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "call-recorder"
+rootProject.name = "recall"
 include(":app")

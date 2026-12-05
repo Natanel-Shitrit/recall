@@ -18,11 +18,11 @@ val hasReleaseSigning = releaseStoreFile?.exists() == true
 val includeX86 = providers.gradleProperty("includeX86_64").orNull.toBoolean()
 
 android {
-    namespace = "io.github.joroizin.callrecorder"
+    namespace = "com.recall"
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "io.github.joroizin.callrecorder"
+        applicationId = "com.recall"
         minSdk = 31
         targetSdk = 36
         versionCode = 4

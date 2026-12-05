@@ -7,7 +7,7 @@ If you are an AI coding agent or contributor picking up the codebase, read [AGEN
 ## Ways to help
 
 ### Report a bug or GrapheneOS filename format
-- Open an issue on [Natanel-Shitrit/call-recorder](https://github.com/Natanel-Shitrit/call-recorder/issues) and include the diagnostic log from **Settings → Diagnostic log → Copy**.
+- Open an issue on [Natanel-Shitrit/recall](https://github.com/Natanel-Shitrit/recall/issues) and include the diagnostic log from **Settings → Diagnostic log → Copy**.
 - If a GrapheneOS recording filename doesn't parse cleanly, share a **redacted** example filename (e.g., `20260315_143022_+15550000000.m4a`) so we can add a unit test in `FilenameParserTest.kt`.
 - **Never attach a real call recording or personal phone numbers to a public issue.**
 - Security and privacy issues should be reported privately; see [SECURITY.md](SECURITY.md).

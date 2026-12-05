@@ -1,6 +1,6 @@
 # AGENTS.md — Handoff, Architecture, Lessons Learned & Roadmap
 
-This repository (`Natanel-Shitrit/call-recorder`) is a fork of [`joroizin/call-recorder`](https://github.com/joroizin/call-recorder) transformed into **Recall**: a privacy-first, **100% offline** Android companion app for **GrapheneOS's native Dialer call recorder** (`Recordings/CallRecordings`), with on-device AI transcription, summarization, and natural-language Smart Search.
+This repository (`Natanel-Shitrit/recall`, Android app ID `com.recall`) is a fork of [`joroizin/call-recorder`](https://github.com/joroizin/call-recorder) transformed into **Recall**: a privacy-first, **100% offline** Android companion app for **GrapheneOS's native Dialer call recorder** (`Recordings/CallRecordings`), with on-device AI transcription, summarization, and natural-language Smart Search.
 
 ---
 
