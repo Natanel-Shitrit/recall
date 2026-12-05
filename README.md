@@ -18,7 +18,7 @@ Recall declares **no `INTERNET` permission**, no microphone permission, no acces
   - Parses timestamps, phone numbers, contact hints, and direction indicators from GrapheneOS / AOSP Dialer filenames.
   - Optionally cross-references the system Call Log and Contacts to label each call with contact name, phone number, and incoming/outgoing direction.
 - **Built-in audio player & management:**
-  - Plays `content://` recording URIs directly (`.m4a`, `.ogg`, `.opus`, `.wav`, `.aac`, `.amr`, `.mp3`, etc.) with scrubber seeking, `±10s` skip controls, and **`1x / 1.25x / 1.5x / 2x`** playback speed.
+  - Plays `content://` recording URIs directly (`.m4a`, `.ogg`, `.opus`, `.wav`, `.aac`, `.amr`, `.mp3`, etc.) with scrubber seeking, `±10s` skip controls, **`1x / 1.25x / 1.5x / 2x`** playback speed, and a live **`Orig` / `AI DSP`** toggle to A/B listen to the original call vs. the DSP-conditioned 16 kHz audio fed to on-device AI.
   - Day-grouped timeline, quick filters (starred, incoming/outgoing, AI notes), Share, Save a copy, and Delete (delete underlying file or remove entry only).
 - **Animated Recording Info sheet:**
   - Tap **Info** on any recording to open a Material 3 bottom sheet displaying format/codec badges, a 2×2 metric grid (Duration, File size, Bitrate, Sample rate & channels), file details, and one-tap **Copy details**.
@@ -26,8 +26,8 @@ Recall declares **no `INTERNET` permission**, no microphone permission, no acces
   - Soft, low-chroma Material 3 sage tonal theme (light & dark) with optional Material You dynamic wallpaper colors, plus the custom **Recall Search Ring** Adaptive Icon with monochrome themed icon support.
 - **100% On-Device AI (Transcription, Diarization, Summarization & Smart Search):**
   - Zero cloud APIs, zero Google Play Services / AICore, and zero `INTERNET` permission — runs strictly locally via `sherpa-onnx`, `whisper.cpp` / `llama.cpp`, and `LiteRT-LM` (with Tensor G5+ NPU support).
-  - **Transcription:** Local `sherpa-onnx` folders (Whisper ONNX / Parakeet TDT) or Whisper GGML (`.bin`, including Hebrew-tuned `ivrit-ai/whisper-large-v3-turbo`) backed by anti-aliased telephony audio conditioning (Kaiser-sinc resampling, 90 Hz HPF, noise-gated AGC) and bundled MIT **Silero VAD**, with language presets (including Hebrew `עברית`) and interactive tap-any-word audio seeking.
-  - **Automatic Speaker Separation (Diarization):** Two-stage offline diarization (`reverb-diarization-v1` / `pyannote` FP32 segmentation + `TitaNet-Large` / `WeSpeaker` embeddings + cosine AHC & micro-cluster consolidation) automatically discovers 1, 2, or 3+ speakers without an artificial 2-speaker cap and renders calls as alternating speaker chat bubbles.
+  - **Transcription:** Local `sherpa-onnx` folders (Whisper ONNX with DTW word timestamps / Parakeet TDT) or Whisper GGML (`.bin`, including Hebrew-tuned `ivrit-ai/whisper-large-v3-turbo`) backed by anti-aliased telephony audio conditioning (Kaiser-sinc resampling, 90 Hz HPF, soft-gated AGC — with optional **Raw (no DSP)** / **Re-process raw** bypass) and bundled MIT **Silero VAD**, with language presets (including Hebrew `עברית`) and interactive tap-any-word audio seeking.
+  - **Automatic Speaker Separation (Diarization):** Two-stage offline diarization (`reverb-diarization-v1` / `pyannote` FP32 segmentation + `TitaNet-Large` / `WeSpeaker` embeddings + cosine AHC & micro-cluster consolidation) automatically discovers 1, 2, or 3+ speakers without an artificial 2-speaker cap, snaps turn handoffs onto sentence/pause boundaries, renders alternating speaker chat bubbles, and flags simultaneous crosstalk (`+ Speaker N talking over`).
   - **Summarization:** Local `.gguf` (e.g., `Gemma 3 4B IT`, `Qwen`) or `.litertlm` (e.g., `Gemma 4` Tensor NPU) models with native chat-template formatting, language-validated summaries & key points (`Match call` / `עברית` / `English`), and English & Hebrew header parsing.
   - **Smart Search:** Natural-language hybrid search combining lexical scoring and multilingual semantic embeddings (e.g., `bge-m3`, `multilingual-e5`, `nomic-embed-text`) with clickable `Play MM:SS` timestamp jumps.
   - **Background Queue & Live Progress:** AndroidX `WorkManager` pipeline with persisted queue survival across restarts, optional charging-only constraint + one-tap *Process now* override, live progress bars in the recordings list and AI Notes sheet, and a real-time streaming Diagnostic Log.
@@ -57,13 +57,14 @@ Recall is built for GrapheneOS users who want minimal permissions and strict off
 You need **JDK 21** and the **Android SDK** (compileSdk 37, targetSdk 36, minSdk 31).
 
 ```sh
-./gradlew :app:testDebugUnitTest   # run JVM unit tests
-./gradlew :app:lintDebug           # run Android lint
-./gradlew :app:assembleDebug       # build debug APK
-./gradlew :app:assembleRelease     # build release APK (recommended for device use)
+./gradlew :app:testDebugUnitTest      # run JVM unit tests
+./gradlew :app:lintDebug              # run Android lint
+./gradlew :app:assembleDebug          # build debug APK
+./gradlew :app:assembleFastRelease    # fast non-debuggable iteration APK (skips R8 & lint)
+./gradlew :app:assembleRelease        # full R8-minified release APK (recommended for daily use)
 ```
 
-For real-device testing and daily use, prefer the **release** APK (`app/build/outputs/apk/release/app-release.apk`) for full ART/Compose optimization. Install over USB or Wireless debugging with:
+For real-device testing and daily use, prefer **`fastRelease`** (fast incremental iteration at full ART/Compose speed) or **`release`** (`app/build/outputs/apk/release/app-release.apk`, full R8 optimization). Install over USB or Wireless debugging with:
 
 ```sh
 adb install -r app/build/outputs/apk/release/app-release.apk
