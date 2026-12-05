@@ -2,6 +2,7 @@ package com.recall.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
@@ -25,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -38,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.recall.R
 import com.recall.ai.AiPowerConstraint
+import com.recall.ai.AudioWavDecoder
 import com.recall.ai.MatchReason
 import com.recall.ai.ProcessingState
 import com.recall.ai.SearchHit
@@ -63,6 +67,9 @@ import com.recall.ai.WordSeekEstimator
 import com.recall.data.AiStatus
 import com.recall.data.Recording
 import com.recall.data.TranscriptSegment
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,14 +78,57 @@ fun AiNotesSheet(
     hasSttModel: Boolean,
     aiState: ProcessingState,
     player: PlayerController,
-    onProcess: (Recording, Boolean) -> Unit,
+    onProcess: (Recording, Boolean, Boolean) -> Unit,
     onProcessNow: (Recording) -> Unit,
     onCancelQueue: () -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var processedPreviewUri by remember(recording.id, recording.lastModified) { mutableStateOf<Uri?>(null) }
+    var preparingProcessedPreview by remember(recording.id, recording.lastModified) { mutableStateOf(false) }
+    val isCurrentInPlayer = player.currentId == recording.id
+    val isListeningProcessed = isCurrentInPlayer && player.playingProcessed && processedPreviewUri != null
+
+    fun ensureProcessedAndPlay(seekMs: Int? = null) {
+        val cached = processedPreviewUri
+        if (cached != null) {
+            if (seekMs != null) {
+                player.playFrom(context, recording.id, cached, seekMs, isProcessed = true)
+            } else {
+                player.switchSource(context, recording.id, cached, isProcessed = true)
+            }
+            return
+        }
+        if (preparingProcessedPreview) return
+        preparingProcessedPreview = true
+        scope.launch {
+            val wavFile = runCatching {
+                withContext(Dispatchers.IO) {
+                    AudioWavDecoder.getOrCreateConditionedPreviewWav(
+                        context = context,
+                        recordingId = recording.id,
+                        sourceUri = recording.contentUri,
+                        sourceLastModified = recording.lastModified,
+                    )
+                }
+            }.getOrNull()
+            preparingProcessedPreview = false
+            if (wavFile != null) {
+                val uri = Uri.fromFile(wavFile)
+                processedPreviewUri = uri
+                if (seekMs != null) {
+                    player.playFrom(context, recording.id, uri, seekMs, isProcessed = true)
+                } else {
+                    player.switchSource(context, recording.id, uri, isProcessed = true)
+                }
+            } else {
+                Toast.makeText(context, "Could not prepare DSP audio preview", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     val isBusy = recording.aiStatus in setOf(
         AiStatus.QUEUED,
         AiStatus.TRANSCRIBING,
@@ -417,16 +467,49 @@ fun AiNotesSheet(
                         }
                     }
 
+                    // A/B audio preview strip: lets you listen to Original vs DSP-conditioned AI input
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = !isListeningProcessed,
+                            onClick = {
+                                player.switchSource(context, recording.id, recording.contentUri, isProcessed = false)
+                            },
+                            label = { Text("Original audio") },
+                        )
+                        FilterChip(
+                            selected = isListeningProcessed,
+                            enabled = !preparingProcessedPreview,
+                            onClick = { ensureProcessedAndPlay() },
+                            label = {
+                                Text(if (preparingProcessedPreview) "Preparing DSP…" else "AI-processed audio")
+                            },
+                        )
+                        Spacer(Modifier.weight(1f))
+                        if (isCurrentInPlayer && player.isPlaying) {
+                            TextButton(onClick = { player.pause() }) { Text("Pause") }
+                        }
+                    }
+
                     if (recording.segments.isNotEmpty()) {
                         val activePosMs = if (player.currentId == recording.id) player.positionMs.toLong() else -1L
                         val hasSpeakers = recording.segments.any { it.speaker != null }
                         val seekAudio: (Long) -> Unit = { targetMs ->
-                            player.playFrom(
-                                context = context,
-                                id = recording.id,
-                                uri = recording.contentUri,
-                                seekMs = targetMs.toInt().coerceAtLeast(0),
-                            )
+                            val safeMs = targetMs.toInt().coerceAtLeast(0)
+                            if (isListeningProcessed) {
+                                ensureProcessedAndPlay(seekMs = safeMs)
+                            } else {
+                                player.playFrom(
+                                    context = context,
+                                    id = recording.id,
+                                    uri = recording.contentUri,
+                                    seekMs = safeMs,
+                                    isProcessed = false,
+                                )
+                            }
                         }
 
                         if (hasSpeakers) {
@@ -500,8 +583,16 @@ fun AiNotesSheet(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         if (hasSttModel) {
-                            FilledTonalButton(onClick = { onProcess(recording, false) }) {
-                                Text("Transcribe & Summarize")
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                FilledTonalButton(onClick = { onProcess(recording, false, false) }) {
+                                    Text("Transcribe & Summarize")
+                                }
+                                OutlinedButton(onClick = { onProcess(recording, false, true) }) {
+                                    Text("Raw (no DSP)")
+                                }
                             }
                         } else {
                             FilledTonalButton(onClick = {
@@ -515,13 +606,16 @@ fun AiNotesSheet(
                 }
             }
 
-            // Re-run button when already processed
+            // Re-run buttons when already processed (with DSP vs Raw without post-processing)
             if (recording.hasAiNotes && hasSttModel && !isBusy) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 ) {
-                    OutlinedButton(onClick = { onProcess(recording, true) }) {
+                    OutlinedButton(onClick = { onProcess(recording, true, true) }) {
+                        Text("Re-process raw")
+                    }
+                    OutlinedButton(onClick = { onProcess(recording, true, false) }) {
                         Text("Re-process")
                     }
                 }
@@ -608,7 +702,14 @@ private fun SpeakerTurnBubble(
                     .padding(horizontal = 13.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // Header pill: Speaker N · MM:SS (tap to jump to turn start)
+                // Header pill: Speaker N · MM:SS + optional overlap badge (tap to jump to turn start)
+                val overlapIds = remember(group.segments) {
+                    group.segments
+                        .flatMap { it.overlapSpeakers }
+                        .filter { it != group.speaker }
+                        .distinct()
+                        .sorted()
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -625,6 +726,20 @@ private fun SpeakerTurnBubble(
                             color = badgeFg,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                         )
+                    }
+                    if (overlapIds.isNotEmpty()) {
+                        val overlapText = overlapIds.joinToString(", ") { "Speaker ${it + 1}" }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                        ) {
+                            Text(
+                                text = "+ $overlapText talking over",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
                     }
                     Text(
                         text = RecordingsListBuilder.formatDurationFast(group.startMs),

@@ -36,14 +36,16 @@ data class AppSettings(
     val llmModelPath: String? = null,
     val llmModelName: String? = null,
     val llmBackend: LlmBackendPreference = LlmBackendPreference.AUTO,
+    /** Output language for summaries & key points (`"auto"` = match call, `"he"` = Hebrew, `"en"` = English). */
+    val summaryLanguage: String = "auto",
     /** Path to a `.gguf` embedding model (e.g. `nomic-embed-text-v1.5.Q4_K_M.gguf`) for semantic search. */
     val embedModelPath: String? = null,
     val embedModelName: String? = null,
-    /** Optional folder containing pyannote segmentation ONNX + speaker embedding ONNX for speaker separation. */
+    /** Optional folder containing segmentation ONNX + speaker embedding ONNX for automatic speaker separation. */
     val diarizationModelPath: String? = null,
     val diarizationModelName: String? = null,
-    /** Expected speaker count for diarization (`2` = standard phone call, `3` = 3-way, `0` = auto-detect). */
-    val diarizationSpeakers: Int = 2,
+    /** 0 = automatic multi-speaker discovery (default). */
+    val diarizationSpeakers: Int = 0,
     /** Automatically queue newly synced calls for on-device AI processing when an STT model is configured. */
     val autoProcessNewCalls: Boolean = false,
     /** Require the phone to be charging before WorkManager starts background AI jobs. */
@@ -79,6 +81,7 @@ class SettingsStore(context: Context) {
             llmModelPath = prefs.getString("llmModelPath", d.llmModelPath),
             llmModelName = prefs.getString("llmModelName", d.llmModelName),
             llmBackend = backend,
+            summaryLanguage = prefs.getString("summaryLanguage", d.summaryLanguage) ?: d.summaryLanguage,
             embedModelPath = prefs.getString("embedModelPath", d.embedModelPath),
             embedModelName = prefs.getString("embedModelName", d.embedModelName),
             diarizationModelPath = prefs.getString("diarizationModelPath", d.diarizationModelPath),
@@ -105,6 +108,7 @@ class SettingsStore(context: Context) {
             .putString("llmModelPath", v.llmModelPath)
             .putString("llmModelName", v.llmModelName)
             .putString("llmBackend", v.llmBackend.name)
+            .putString("summaryLanguage", v.summaryLanguage)
             .putString("embedModelPath", v.embedModelPath)
             .putString("embedModelName", v.embedModelName)
             .putString("diarizationModelPath", v.diarizationModelPath)

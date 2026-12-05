@@ -35,13 +35,22 @@ class CallProcessingWorker(
             .onFailure { DiagLog.log("ai: worker foreground skipped (${it.javaClass.simpleName})") }
 
         val coordinator = applicationContext.app.aiCoordinator
+        if (runAttemptCount >= MAX_RUN_ATTEMPTS) {
+            DiagLog.log("ai: worker exceeded max attempts (attempt=$runAttemptCount, count=${recordingIds.size})")
+            coordinator.markInterruptedBatchFailed(recordingIds)
+            return Result.failure()
+        }
         return try {
             for ((index, id) in recordingIds.withIndex()) {
                 if (isStopped) break
                 runCatching { setForeground(buildForegroundInfo(index + 1, recordingIds.size)) }
                 when (mode) {
                     MODE_REINDEX_EMBEDDINGS -> coordinator.reindexRecordingEmbeddings(id)
-                    else -> coordinator.processRecordingNow(id, force = inputData.getBoolean(KEY_FORCE, false))
+                    else -> coordinator.processRecordingNow(
+                        recordingId = id,
+                        force = inputData.getBoolean(KEY_FORCE, false),
+                        skipConditioning = inputData.getBoolean(KEY_SKIP_CONDITIONING, false),
+                    )
                 }
             }
             Result.success()
@@ -99,10 +108,12 @@ class CallProcessingWorker(
         const val KEY_MODE = "mode"
         const val KEY_RECORDING_IDS = "recording_ids"
         const val KEY_FORCE = "force"
+        const val KEY_SKIP_CONDITIONING = "skip_conditioning"
         const val MODE_PROCESS_SINGLE = "process"
         const val MODE_REINDEX_EMBEDDINGS = "reindex_embeddings"
 
         private const val CHANNEL_ID = "recall_ai_processing"
         private const val NOTIFICATION_ID = 4102
+        private const val MAX_RUN_ATTEMPTS = 3
     }
 }

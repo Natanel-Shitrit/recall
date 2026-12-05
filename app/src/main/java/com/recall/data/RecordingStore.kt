@@ -25,6 +25,8 @@ data class TranscriptSegment(
     val endMs: Long,
     /** 0-based speaker cluster ID when diarization is available (`0` = Speaker 1, `1` = Speaker 2, ...). */
     val speaker: Int? = null,
+    /** Additional 0-based speaker IDs detected talking simultaneously over this segment (mono overlap). */
+    val overlapSpeakers: List<Int> = emptyList(),
 )
 
 data class TranscriptChunk(
@@ -70,6 +72,11 @@ object SegmentJson {
                 .put("s", seg.startMs)
                 .put("e", seg.endMs)
             if (seg.speaker != null) obj.put("sp", seg.speaker)
+            if (seg.overlapSpeakers.isNotEmpty()) {
+                val ov = JSONArray()
+                for (id in seg.overlapSpeakers) ov.put(id)
+                obj.put("ov", ov)
+            }
             arr.put(obj)
         }
         return arr.toString()
@@ -87,7 +94,18 @@ object SegmentJson {
                     val s = o.optLong("s", 0L).coerceAtLeast(0L)
                     val e = o.optLong("e", s).coerceAtLeast(s)
                     val sp = if (o.has("sp") && !o.isNull("sp")) o.optInt("sp", -1).takeIf { it >= 0 } else null
-                    out += TranscriptSegment(text = text, startMs = s, endMs = e, speaker = sp)
+                    val ovArr = o.optJSONArray("ov")
+                    val overlap = if (ovArr != null && ovArr.length() > 0) {
+                        val list = ArrayList<Int>(ovArr.length())
+                        for (j in 0 until ovArr.length()) {
+                            val id = ovArr.optInt(j, -1)
+                            if (id >= 0 && id != sp && id !in list) list += id
+                        }
+                        list
+                    } else {
+                        emptyList()
+                    }
+                    out += TranscriptSegment(text = text, startMs = s, endMs = e, speaker = sp, overlapSpeakers = overlap)
                 }
             }
             out

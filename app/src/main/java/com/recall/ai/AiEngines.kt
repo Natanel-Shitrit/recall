@@ -15,7 +15,11 @@ import com.k2fsa.sherpa.onnx.OfflineSpeakerSegmentationModelConfig
 import com.k2fsa.sherpa.onnx.OfflineSpeakerSegmentationPyannoteModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
+import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
+import com.k2fsa.sherpa.onnx.Vad
+import com.k2fsa.sherpa.onnx.VadModelConfig
 import com.llamatik.core.platform.LlamaBridge
 import com.llamatik.core.platform.WhisperBridge
 import com.recall.data.DiagLog
@@ -43,6 +47,9 @@ interface SummarizationEngine {
         callTitle: String,
         modelPath: String,
         backendPreference: LlmBackendPreference = LlmBackendPreference.AUTO,
+        segments: List<com.recall.data.TranscriptSegment> = emptyList(),
+        detectedLanguage: String? = null,
+        summaryLanguageSetting: String = "auto",
     ): SummaryResult
 
     suspend fun expandQueryKeywords(
@@ -82,7 +89,7 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
         unloadEmbedIfNeeded()
         val threads = AiCapabilities.recommendedSttThreads(availableCores, threadOverride)
         when (model) {
-            is SttModelDescriptor.SherpaParakeet -> transcribeSherpaParakeet(wavFile, model, threads, diarization, diarizationSpeakers, onProgress)
+            is SttModelDescriptor.SherpaParakeet -> transcribeSherpaParakeet(wavFile, model, languageCode, threads, diarization, diarizationSpeakers, onProgress)
             is SttModelDescriptor.SherpaWhisper -> transcribeSherpaWhisper(wavFile, model, languageCode, threads, diarization, diarizationSpeakers, onProgress)
             is SttModelDescriptor.WhisperGgml -> transcribeWhisperCpp(wavFile, model, languageCode, threads, diarization, diarizationSpeakers, onProgress)
         }
@@ -93,11 +100,29 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
         callTitle: String,
         modelPath: String,
         backendPreference: LlmBackendPreference,
+        segments: List<com.recall.data.TranscriptSegment>,
+        detectedLanguage: String?,
+        summaryLanguageSetting: String,
     ): SummaryResult = lock.withLock {
         unloadEmbedIfNeeded()
         when (ModelFormatDetector.detectLlmFormat(modelPath)) {
-            LlmModelFormat.LITERT_LM -> summarizeWithLiteRt(transcript, callTitle, modelPath, backendPreference)
-            LlmModelFormat.GGUF -> summarizeWithLlamaCpp(transcript, callTitle, modelPath)
+            LlmModelFormat.LITERT_LM -> summarizeWithLiteRt(
+                transcript = transcript,
+                segments = segments,
+                callTitle = callTitle,
+                detectedLanguage = detectedLanguage,
+                summaryLanguageSetting = summaryLanguageSetting,
+                modelPath = modelPath,
+                backendPreference = backendPreference,
+            )
+            LlmModelFormat.GGUF -> summarizeWithLlamaCpp(
+                transcript = transcript,
+                segments = segments,
+                callTitle = callTitle,
+                detectedLanguage = detectedLanguage,
+                summaryLanguageSetting = summaryLanguageSetting,
+                modelPath = modelPath,
+            )
         }
     }
 
@@ -148,80 +173,278 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
         unloadEmbedIfNeeded()
     }
 
-    // --- Diarization & STT implementations ---
+    // --- Silero VAD, Diarization & STT implementations ---
 
     /**
-     * Runs `sherpa-onnx` offline speaker diarization (pyannote segmentation + speaker embedding
-     * clustering) and strictly releases its native memory before any STT model is loaded.
+     * Runs bundled MIT-licensed `silero_vad.onnx` (629 KB, <1 ms per 30 s audio) to detect true
+     * neural speech intervals and strip ringtones, dial tones, and dead air before STT.
+     * Strictly releases native VAD memory in `finally` before any diarizer or STT engine loads.
+     */
+    private fun runSileroVad(samples: FloatArray): List<Pair<Long, Long>> {
+        if (samples.isEmpty()) return emptyList()
+        return runCatching {
+            val sr = PcmResampler.TARGET_SAMPLE_RATE
+            val winSize = 512
+            val config = VadModelConfig(
+                sileroVadModelConfig = SileroVadModelConfig(
+                    model = "silero_vad.onnx",
+                    // Sensitive threshold (0.28) catches quiet far-end voices and soft trailing goodbyes.
+                    threshold = 0.28f,
+                    minSilenceDuration = 0.40f,
+                    minSpeechDuration = 0.15f,
+                    windowSize = winSize,
+                    maxSpeechDuration = 16.0f,
+                ),
+                sampleRate = sr,
+                numThreads = 1,
+                provider = "cpu",
+            )
+            val vad = Vad(assetManager = appContext.assets, config = config)
+            val spans = ArrayList<Pair<Long, Long>>()
+            try {
+                var offset = 0
+                while (offset < samples.size) {
+                    val end = minOf(samples.size, offset + winSize)
+                    val chunk = if (end - offset == winSize) {
+                        samples.copyOfRange(offset, end)
+                    } else {
+                        FloatArray(winSize).also { samples.copyInto(it, 0, offset, end) }
+                    }
+                    vad.acceptWaveform(chunk)
+                    while (!vad.empty()) {
+                        val seg = vad.front()
+                        vad.pop()
+                        val sMs = (seg.start * 1000L) / sr
+                        val eMs = ((seg.start + seg.samples.size) * 1000L) / sr
+                        if (eMs > sMs) spans += sMs to eMs
+                    }
+                    offset += winSize
+                }
+                vad.flush()
+                while (!vad.empty()) {
+                    val seg = vad.front()
+                    vad.pop()
+                    val sMs = (seg.start * 1000L) / sr
+                    val eMs = ((seg.start + seg.samples.size) * 1000L) / sr
+                    if (eMs > sMs) spans += sMs to eMs
+                }
+                DiagLog.log("ai: silero-vad done (speechSpans=${spans.size})")
+                spans
+            } finally {
+                runCatching { vad.release() }
+            }
+        }.onFailure { t ->
+            DiagLog.log("ai: silero-vad skipped (${t.javaClass.simpleName})")
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Runs two-stage automatic speaker diarization (no artificial 2-speaker cap):
+     * 1. `OfflineSpeakerDiarization` (`reverb` / `pyannote` segmentation + initial conservative clustering,
+     *    `numClusters = -1`, `threshold = 0.55f`, `computeConfidence = true`) so multiple voices on
+     *    speakerphone are never prematurely collapsed.
+     * 2. Re-embeds turns via `SpeakerEmbeddingExtractor` and runs [SpeakerClusterConsolidator]
+     *    (cosine AHC + pyannote-style `min_cluster_size` outlier absorption) so phantom echo/codec
+     *    clusters are absorbed while genuinely distinct speakers keep independent identities.
+     * Both native engines are strictly released before any STT model is loaded.
      */
     private fun runSpeakerDiarization(
         samples: FloatArray,
         diarization: DiarizationModelDescriptor,
         threads: Int,
-        expectedSpeakers: Int,
+        @Suppress("UNUSED_PARAMETER") expectedSpeakers: Int,
     ): List<DiarizationTurn> {
-        val numClusters = if (expectedSpeakers > 0) expectedSpeakers else -1
-        // When auto-detecting on cellular audio, use a looser threshold (0.80) so telephony compression
-        // and echo don't fragment 2 callers into 5-7 phantom speakers.
-        val clusterThreshold = if (numClusters > 0) 0.5f else 0.80f
-        DiagLog.log("ai: diarization start (threads=$threads, numClusters=$numClusters, threshold=$clusterThreshold)")
+        DiagLog.log("ai: diarization start (auto-cluster, threads=$threads, seg=${File(diarization.segmentationPath).name}, emb=${File(diarization.embeddingPath).name})")
         return runCatching {
-            val config = OfflineSpeakerDiarizationConfig(
-                segmentation = OfflineSpeakerSegmentationModelConfig(
-                    pyannote = OfflineSpeakerSegmentationPyannoteModelConfig(model = diarization.segmentationPath),
-                    numThreads = threads,
-                    provider = "cpu",
-                ),
-                embedding = SpeakerEmbeddingExtractorConfig(
-                    model = diarization.embeddingPath,
-                    numThreads = threads,
-                    provider = "cpu",
-                ),
-                clustering = FastClusteringConfig(
-                    numClusters = numClusters,
-                    threshold = clusterThreshold,
-                ),
-                minDurationOn = 0.3f,
-                minDurationOff = 0.5f,
-            )
-            val diarizer = OfflineSpeakerDiarization(assetManager = null, config = config)
-            try {
-                val raw = diarizer.process(samples)
-                val turns = raw.mapNotNull { seg ->
-                    val s = (seg.start * 1000f).toLong().coerceAtLeast(0L)
-                    val e = (seg.end * 1000f).toLong().coerceAtLeast(s)
-                    if (e > s) DiarizationTurn(startMs = s, endMs = e, speaker = seg.speaker) else null
+            val rawTurns: List<DiarizationTurn> = run {
+                val config = OfflineSpeakerDiarizationConfig(
+                    segmentation = OfflineSpeakerSegmentationModelConfig(
+                        pyannote = OfflineSpeakerSegmentationPyannoteModelConfig(
+                            model = diarization.segmentationPath,
+                            windowShiftRatio = 0.1f,
+                        ),
+                        numThreads = threads,
+                        provider = "cpu",
+                    ),
+                    embedding = SpeakerEmbeddingExtractorConfig(
+                        model = diarization.embeddingPath,
+                        numThreads = threads,
+                        provider = "cpu",
+                    ),
+                    clustering = FastClusteringConfig(
+                        numClusters = -1,
+                        threshold = 0.55f,
+                        computeConfidence = true,
+                    ),
+                    minDurationOn = 0.25f,
+                    minDurationOff = 0.15f,
+                )
+                val diarizer = OfflineSpeakerDiarization(assetManager = null, config = config)
+                try {
+                    diarizer.process(samples).mapNotNull { seg ->
+                        val s = (seg.start * 1000f).toLong().coerceAtLeast(0L)
+                        val e = (seg.end * 1000f).toLong().coerceAtLeast(s)
+                        if (e > s) {
+                            DiarizationTurn(
+                                startMs = s,
+                                endMs = e,
+                                speaker = seg.speaker,
+                                confidence = seg.confidence,
+                            )
+                        } else {
+                            null
+                        }
+                    }
+                } finally {
+                    runCatching { diarizer.release() }
                 }
-                val speakerCount = turns.map { it.speaker }.distinct().size
-                DiagLog.log("ai: diarization done (turns=${turns.size}, speakers=$speakerCount)")
-                turns
-            } finally {
-                runCatching { diarizer.release() }
             }
+            if (rawTurns.isEmpty()) {
+                DiagLog.log("ai: diarization done (turns=0, speakers=0)")
+                return@runCatching emptyList()
+            }
+
+            val rawSpeakerCount = rawTurns.map { it.speaker }.distinct().size
+            val turnEmbeddings = extractTurnEmbeddings(samples, rawTurns, diarization.embeddingPath, threads)
+            val mergeSim = ModelFormatDetector.recommendedDiarizationMergeSimilarity(diarization.embeddingPath)
+            val consolidated = SpeakerClusterConsolidator.consolidate(
+                rawTurns = rawTurns,
+                turnEmbeddings = turnEmbeddings,
+                mergeSimThreshold = mergeSim,
+            )
+            val finalSpeakerCount = consolidated.map { it.speaker }.distinct().size
+            DiagLog.log(
+                "ai: diarization done (rawSpeakers=$rawSpeakerCount -> finalSpeakers=$finalSpeakerCount, turns=${consolidated.size}, embTurns=${turnEmbeddings.size}, mergeSim=$mergeSim)"
+            )
+            consolidated
         }.onFailure { t ->
             DiagLog.log("ai: diarization failed (${t.javaClass.simpleName}), continuing without speakers")
         }.getOrDefault(emptyList())
     }
 
+    /**
+     * Extracts turn-level speaker embeddings via `SpeakerEmbeddingExtractor` (averaging 2.5 s sliding
+     * sub-windows on turns > 3.5 s) and releases native extractor RAM in `finally`.
+     */
+    private fun extractTurnEmbeddings(
+        samples: FloatArray,
+        turns: List<DiarizationTurn>,
+        embeddingModelPath: String,
+        threads: Int,
+    ): Map<Int, FloatArray> {
+        val sr = PcmResampler.TARGET_SAMPLE_RATE
+        val minSamples = sr / 2 // 500 ms minimum for a reliable voiceprint
+        val winSamples = (sr * 2.5f).toInt()
+        val hopSamples = (sr * 1.5f).toInt()
+        val out = HashMap<Int, FloatArray>()
+
+        val extractor = SpeakerEmbeddingExtractor(
+            assetManager = null,
+            config = SpeakerEmbeddingExtractorConfig(
+                model = embeddingModelPath,
+                numThreads = threads,
+                provider = "cpu",
+            ),
+        )
+        try {
+            fun computeSpan(startSample: Int, endSample: Int): FloatArray? {
+                if (endSample - startSample < minSamples) return null
+                val slice = samples.copyOfRange(startSample, endSample)
+                val stream = extractor.createStream()
+                return try {
+                    stream.acceptWaveform(slice, sr)
+                    stream.inputFinished()
+                    if (extractor.isReady(stream)) {
+                        extractor.compute(stream).takeIf { it.isNotEmpty() }
+                    } else {
+                        null
+                    }
+                } finally {
+                    runCatching { stream.release() }
+                }
+            }
+
+            for (i in turns.indices) {
+                val t = turns[i]
+                val s0 = ((t.startMs * sr) / 1000L).toInt().coerceIn(0, samples.size)
+                val s1 = ((t.endMs * sr) / 1000L).toInt().coerceIn(s0, samples.size)
+                val len = s1 - s0
+                if (len < minSamples) continue
+
+                if (len <= (sr * 3.5f).toInt()) {
+                    computeSpan(s0, s1)?.let { out[i] = it }
+                } else {
+                    var acc: DoubleArray? = null
+                    var count = 0
+                    var pos = s0
+                    while (pos + minSamples <= s1 && count < 6) {
+                        val subEnd = minOf(s1, pos + winSamples)
+                        val emb = computeSpan(pos, subEnd)
+                        if (emb != null) {
+                            if (acc == null) acc = DoubleArray(emb.size)
+                            if (acc.size == emb.size) {
+                                var normSq = 0.0
+                                for (v in emb) normSq += v * v
+                                val inv = if (normSq > 1e-12) 1.0 / kotlin.math.sqrt(normSq) else 1.0
+                                for (d in emb.indices) acc[d] += emb[d] * inv
+                                count++
+                            }
+                        }
+                        if (subEnd >= s1) break
+                        pos += hopSamples
+                    }
+                    if (acc != null && count > 0) {
+                        out[i] = FloatArray(acc.size) { (acc[it] / count.toDouble()).toFloat() }
+                    }
+                }
+            }
+        } finally {
+            runCatching { extractor.release() }
+        }
+        return out
+    }
+
     private fun transcribeSherpaParakeet(
         wavFile: File,
         model: SttModelDescriptor.SherpaParakeet,
+        languageCode: String,
         threads: Int,
         diarization: DiarizationModelDescriptor?,
         diarizationSpeakers: Int,
         onProgress: (detail: String, fraction: Float?) -> Unit,
     ): TranscriptOutput {
         val samples = AudioWavDecoder.readWavAsFloatArray(wavFile)
+        val vadSpans = runSileroVad(samples)
         val rawTurns = if (diarization != null) {
             onProgress("Separating speakers…", 0.08f)
             runSpeakerDiarization(samples, diarization, threads, diarizationSpeakers)
         } else {
             emptyList()
         }
-        onProgress("Transcribing audio…", 0.30f)
-        DiagLog.log("ai: stt sherpa-parakeet init (threads=$threads)")
+        val windows = VadWindowBuilder.buildCoverageSafeWindows(
+            vadSpansMs = vadSpans,
+            diarizationTurns = rawTurns,
+            samples = samples,
+            sampleRate = PcmResampler.TARGET_SAMPLE_RATE,
+            minWindowSec = 35,
+            maxWindowSec = 55,
+        ).ifEmpty {
+            listOf(
+                AudioWindow(
+                    startSample = 0,
+                    endSample = samples.size,
+                    startMs = 0L,
+                    endMs = (samples.size.toLong() * 1000L) / PcmResampler.TARGET_SAMPLE_RATE,
+                )
+            )
+        }
+        if (windows.isEmpty()) return TranscriptOutput(language = languageCode.takeUnless { it.isBlank() || it == "auto" }, fullText = "", segments = emptyList())
+
+        val featureDim = ModelFormatDetector.detectParakeetFeatureDim(model.encoderPath, model.rootPath)
+        onProgress("Loading speech model…", 0.16f)
+        DiagLog.log("ai: stt sherpa-parakeet init (threads=$threads, mels=$featureDim, windows=${windows.size}, diarized=${rawTurns.isNotEmpty()})")
         val config = OfflineRecognizerConfig(
-            featConfig = FeatureConfig(sampleRate = PcmResampler.TARGET_SAMPLE_RATE, featureDim = 80),
+            featConfig = FeatureConfig(sampleRate = PcmResampler.TARGET_SAMPLE_RATE, featureDim = featureDim),
             modelConfig = OfflineModelConfig(
                 transducer = OfflineTransducerModelConfig(
                     encoder = model.encoderPath,
@@ -235,28 +458,54 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
             ),
         )
         val recognizer = OfflineRecognizer(assetManager = null, config = config)
+        val allSegments = ArrayList<com.recall.data.TranscriptSegment>()
+        var detectedLang: String? = languageCode.takeUnless { it.isBlank() || it == "auto" }
         try {
-            val stream = recognizer.createStream()
-            try {
-                stream.acceptWaveform(samples, PcmResampler.TARGET_SAMPLE_RATE)
-                recognizer.decode(stream)
-                val result = recognizer.getResult(stream)
-                val fullText = result.text.replace(Regex("""\s+"""), " ").trim()
-                val baseSegments = SherpaTokenSegmenter.toSegments(
-                    fullText = fullText,
-                    tokens = result.tokens,
-                    timestampsSec = result.timestamps,
+            val totalWindows = windows.size
+            for ((idx, win) in windows.withIndex()) {
+                val startFrac = 0.18f + 0.78f * (idx.toFloat() / totalWindows.toFloat())
+                onProgress(
+                    if (totalWindows > 1) "Transcribing part ${idx + 1} of $totalWindows…" else "Transcribing audio…",
+                    startFrac,
                 )
-                val segments = if (rawTurns.isNotEmpty()) {
-                    DiarizationTurnMerger.assignSpeakersToSegments(baseSegments, rawTurns)
-                } else {
-                    baseSegments
+                val slice = samples.copyOfRange(win.startSample, win.endSample)
+                val stream = recognizer.createStream()
+                try {
+                    stream.acceptWaveform(slice, PcmResampler.TARGET_SAMPLE_RATE)
+                    recognizer.decode(stream)
+                    val result = recognizer.getResult(stream)
+                    var text = TranscriptPostProcessor.stripRepetitionLoops(result.text)
+                    // Deduplicate boundary words if this window overlapped the previous window on a >22s monologue.
+                    if (idx > 0 && win.startMs < windows[idx - 1].endMs && allSegments.isNotEmpty() && text.isNotEmpty()) {
+                        val prevText = allSegments.last().text
+                        val merged = TranscriptPostProcessor.mergeOverlappingText(prevText, text)
+                        text = if (merged.startsWith(prevText)) {
+                            merged.removePrefix(prevText).trim()
+                        } else {
+                            text
+                        }
+                    }
+                    if (result.lang.isNotBlank()) {
+                        detectedLang = result.lang.trim()
+                    }
+                    if (text.isNotEmpty()) {
+                        val windowSegments = SherpaTokenSegmenter.toSpeakerAttributedSegments(
+                            fullText = text,
+                            tokens = result.tokens,
+                            timestampsSec = result.timestamps,
+                            diarizationTurns = rawTurns,
+                            windowOffsetMs = win.startMs,
+                            durationsSec = result.durations,
+                        )
+                        allSegments += windowSegments
+                    }
+                    DiagLog.log("ai: stt sherpa-parakeet window ${idx + 1}/$totalWindows done (toks=${result.tokens.size}, ts=${result.timestamps.size})")
+                } finally {
+                    runCatching { stream.release() }
                 }
-                val lang = result.lang.trim().takeIf { it.isNotEmpty() }
-                return TranscriptOutput(language = lang, fullText = fullText, segments = segments)
-            } finally {
-                runCatching { stream.release() }
             }
+            val fullText = allSegments.joinToString(" ") { it.text }.trim()
+            return TranscriptOutput(language = detectedLang, fullText = fullText, segments = allSegments)
         } finally {
             runCatching { recognizer.release() }
         }
@@ -273,6 +522,8 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
     ): TranscriptOutput {
         val langArg = languageCode.takeUnless { it.isBlank() || it == "auto" }.orEmpty()
         val samples = AudioWavDecoder.readWavAsFloatArray(wavFile)
+        val audioStats = AudioLevelSummary.measure(samples)
+        val vadSpans = runSileroVad(samples)
         val rawTurns = if (diarization != null) {
             onProgress("Separating speakers…", 0.08f)
             runSpeakerDiarization(samples, diarization, threads, diarizationSpeakers)
@@ -280,18 +531,34 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
             emptyList()
         }
 
-        // Always feed Whisper full ~16-24s conversational windows (never tiny clipped diarization slices)
-        // so it preserves full context, runs 5-8x faster, and never clips trailing words at turn edges.
-        // Keep maxWindowSec <= 24 so 24s + 0.5s trailing silence + 3.0s tailPaddings <= Whisper's 30s limit.
-        val windows = AudioWindowSplitter.split(
+        // Build coverage-safe 10–16 s windows from the UNION of Silero VAD, diarization turns, and
+        // a low-threshold RMS scan so quiet speakers and trailing call endings are NEVER dropped,
+        // while keeping each window well below sherpa-onnx's n_text_ctx/2 (224-token) Hebrew ceiling.
+        val windows = VadWindowBuilder.buildCoverageSafeWindows(
+            vadSpansMs = vadSpans,
+            diarizationTurns = rawTurns,
             samples = samples,
             sampleRate = PcmResampler.TARGET_SAMPLE_RATE,
-            minWindowSec = 16,
-            maxWindowSec = 24,
-        )
+            minWindowSec = 10,
+            maxWindowSec = 16,
+        ).ifEmpty {
+            AudioWindowSplitter.split(
+                samples = samples,
+                sampleRate = PcmResampler.TARGET_SAMPLE_RATE,
+                minWindowSec = 10,
+                maxWindowSec = 16,
+                silenceRmsThreshold = 0.0005f,
+            )
+        }
         val featureDim = ModelFormatDetector.detectWhisperFeatureDim(model.encoderPath, model.rootPath)
+        val vadLastMs = vadSpans.maxOfOrNull { it.second } ?: 0L
+        val diarLastMs = rawTurns.maxOfOrNull { it.endMs } ?: 0L
+        val winLastMs = windows.maxOfOrNull { it.endMs } ?: 0L
         DiagLog.log(
-            "ai: stt sherpa-whisper init (threads=$threads, mels=$featureDim, lang=${langArg.ifEmpty { "auto" }}, windows=${windows.size}, diarized=${rawTurns.isNotEmpty()})"
+            "ai: audio stats (durMs=${audioStats.durationMs}, dB=${audioStats.p10Db}/${audioStats.p50Db}/${audioStats.p90Db}, active=${audioStats.activeFramePercent}%, vadEndMs=$vadLastMs, diarEndMs=$diarLastMs, winEndMs=$winLastMs)"
+        )
+        DiagLog.log(
+            "ai: stt sherpa-whisper init (threads=$threads, mels=$featureDim, lang=${langArg.ifEmpty { "auto" }}, windows=${windows.size}, vad=${vadSpans.size}, diarized=${rawTurns.isNotEmpty()})"
         )
         if (windows.isEmpty()) return TranscriptOutput(language = langArg.ifEmpty { null }, fullText = "", segments = emptyList())
 
@@ -305,7 +572,10 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
                     language = langArg,
                     task = "transcribe",
                     tailPaddings = 300,
-                    enableSegmentTimestamps = true,
+                    enableTokenTimestamps = true,
+                    // Keep false so Whisper emits OpenAI's no_timestamps DTW anchor token, avoids
+                    // wasting token budget on <|t|> markers, and avoids premature segment-EOT cutoffs.
+                    enableSegmentTimestamps = false,
                 ),
                 tokens = model.tokensPath,
                 numThreads = threads,
@@ -329,22 +599,36 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
                 samples.copyInto(paddedSlice, destinationOffset = 0, startIndex = win.startSample, endIndex = win.endSample)
                 val stream = recognizer.createStream()
                 try {
+                    // Critical for Hebrew byte-level BPE (2.5–4.5 tokens/word): sherpa-onnx's default
+                    // max_tokens_per_second=6 truncates dense Hebrew windows and call endings!
+                    stream.setOption("max_tokens_per_second", "16")
                     stream.acceptWaveform(paddedSlice, PcmResampler.TARGET_SAMPLE_RATE)
                     recognizer.decode(stream)
                     val result = recognizer.getResult(stream)
-                    val text = result.text.replace(Regex("""\s+"""), " ").trim()
+                    var text = TranscriptPostProcessor.stripRepetitionLoops(result.text)
+                    // Deduplicate boundary words if this window overlapped the previous window on a >16s monologue.
+                    if (idx > 0 && win.startMs < windows[idx - 1].endMs && allSegments.isNotEmpty() && text.isNotEmpty()) {
+                        val prevText = allSegments.last().text
+                        val merged = TranscriptPostProcessor.mergeOverlappingText(prevText, text)
+                        text = if (merged.startsWith(prevText)) {
+                            merged.removePrefix(prevText).trim()
+                        } else {
+                            text
+                        }
+                    }
                     if (detectedLang.isEmpty() && result.lang.isNotBlank()) {
                         detectedLang = result.lang.trim()
                     }
                     if (text.isNotEmpty()) {
                         if (result.timestamps.isNotEmpty() && result.tokens.isNotEmpty()) {
-                            val sub = SherpaTokenSegmenter.toSegments(text, result.tokens, result.timestamps)
-                            for (seg in sub) {
-                                allSegments += seg.copy(
-                                    startMs = win.startMs + seg.startMs,
-                                    endMs = (win.startMs + seg.endMs).coerceAtMost(win.endMs),
-                                )
-                            }
+                            allSegments += SherpaTokenSegmenter.toSpeakerAttributedSegments(
+                                fullText = text,
+                                tokens = result.tokens,
+                                timestampsSec = result.timestamps,
+                                diarizationTurns = rawTurns,
+                                windowOffsetMs = win.startMs,
+                                durationsSec = result.durations,
+                            )
                         } else {
                             val audioPauses = AudioWindowSplitter.findPauseTimestampsMs(
                                 samples = samples,
@@ -354,13 +638,27 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
                             )
                             val speakerBoundaries = rawTurns
                                 .flatMap { listOf(it.startMs, it.endMs) }
-                                .filter { it > win.startMs + 300L && it < win.endMs - 300L }
+                                .filter { it > win.startMs + 200L && it < win.endMs - 200L }
+                            val activeSpans = if (rawTurns.isNotEmpty()) {
+                                rawTurns.mapNotNull { t ->
+                                    val s = maxOf(win.startMs, t.startMs)
+                                    val e = minOf(win.endMs, t.endMs)
+                                    if (e > s) s to e else null
+                                }
+                            } else {
+                                vadSpans.mapNotNull { (s0, e0) ->
+                                    val s = maxOf(win.startMs, s0)
+                                    val e = minOf(win.endMs, e0)
+                                    if (e > s) s to e else null
+                                }
+                            }
                             allSegments += SentenceSegmentSplitter.splitWindowText(
                                 text = text,
                                 startMs = win.startMs,
                                 endMs = win.endMs,
                                 speaker = null,
                                 pauseTimestampsMs = (audioPauses + speakerBoundaries).distinct().sorted(),
+                                activeSpans = activeSpans,
                             )
                         }
                     }
@@ -370,13 +668,13 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
                         doneFrac,
                     )
                     DiagLog.log(
-                        "ai: stt sherpa-whisper window ${idx + 1}/${windows.size} done (toks=${result.tokens.size}, ts=${result.timestamps.size})"
+                        "ai: stt sherpa-whisper window ${idx + 1}/${windows.size} [${win.startMs}..${win.endMs}ms] done (toks=${result.tokens.size}, ts=${result.timestamps.size})"
                     )
                 } finally {
                     runCatching { stream.release() }
                 }
             }
-            val taggedSegments = if (rawTurns.isNotEmpty()) {
+            val taggedSegments = if (rawTurns.isNotEmpty() && allSegments.any { it.speaker == null }) {
                 DiarizationTurnMerger.assignSpeakersToSegments(allSegments, rawTurns)
             } else {
                 allSegments
@@ -437,17 +735,27 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
 
     private fun summarizeWithLlamaCpp(
         transcript: String,
+        segments: List<com.recall.data.TranscriptSegment>,
         callTitle: String,
+        detectedLanguage: String?,
+        summaryLanguageSetting: String,
         modelPath: String,
     ): SummaryResult {
         val threads = AiCapabilities.recommendedLlamaThreads(availableCores)
-        DiagLog.log("ai: llm llama.cpp summarize (${File(modelPath).name}, threads=$threads)")
+        val bundle = SummaryPromptBuilder.build(
+            segments = segments,
+            fallbackTranscript = transcript,
+            callTitle = callTitle,
+            detectedLanguage = detectedLanguage,
+            summaryLanguageSetting = summaryLanguageSetting,
+        )
+        DiagLog.log("ai: llm llama.cpp summarize (${File(modelPath).name}, threads=$threads, lang=${bundle.language.name})")
         LlamaBridge.updateGenerateParams(
             temperature = 0.2f,
-            maxTokens = 384,
+            maxTokens = 512,
             topP = 0.9f,
             topK = 40,
-            repeatPenalty = 1.1f,
+            repeatPenalty = 1.05f,
             contextLength = 4096,
             numThreads = threads,
             useMmap = true,
@@ -460,18 +768,83 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
         }
         return try {
             runCatching { LlamaBridge.sessionReset() }
-            val contextBlock = SummaryParser.prepareContext(transcript)
-            val userPrompt = SummaryParser.buildUserPrompt(callTitle)
-            val raw = LlamaBridge.generateWithContext(
-                systemPrompt = SummaryParser.SYSTEM_PROMPT,
-                contextBlock = contextBlock,
-                userPrompt = userPrompt,
+            val prompt1 = formatLlamaChatPrompt(
+                modelPath = modelPath,
+                systemPrompt = bundle.systemPrompt,
+                userPrompt = bundle.userPrompt,
+                assistantPrefill = "",
             )
-            SummaryParser.parse(raw)
+            val raw1 = LlamaBridge.generate(prompt1)
+            val result1 = SummaryParser.parse(raw1)
+            if (SummaryLanguageValidator.matches(result1, bundle.language)) {
+                return result1
+            }
+
+            // Single in-memory retry (zero model reload) with greedy decoding + native header prefill
+            // so summaries & key points stay strictly in the target language.
+            DiagLog.log("ai: llm summary language mismatch (target=${bundle.language.name}), retrying")
+            runCatching { LlamaBridge.sessionReset() }
+            LlamaBridge.updateGenerateParams(
+                temperature = 0.0f,
+                maxTokens = 512,
+                topP = 0.9f,
+                topK = 40,
+                repeatPenalty = 1.05f,
+                contextLength = 4096,
+                numThreads = threads,
+                useMmap = true,
+                flashAttention = true,
+                batchSize = 512,
+                gpuLayers = 0,
+            )
+            val prompt2 = formatLlamaChatPrompt(
+                modelPath = modelPath,
+                systemPrompt = bundle.systemPrompt,
+                userPrompt = bundle.userPrompt + bundle.retryReminder,
+                assistantPrefill = bundle.assistantPrefill,
+            )
+            val raw2 = bundle.assistantPrefill + LlamaBridge.generate(prompt2)
+            val result2 = SummaryParser.parse(raw2)
+            when {
+                SummaryLanguageValidator.matches(result2, bundle.language) -> result2
+                SummaryLanguageValidator.targetScriptScore(result2, bundle.language) >
+                    SummaryLanguageValidator.targetScriptScore(result1, bundle.language) &&
+                    result2.summary.isNotBlank() -> result2
+                else -> result1
+            }
         } finally {
             runCatching { LlamaBridge.sessionReset() }
             runCatching { LlamaBridge.shutdown() }
         }
+    }
+
+    /**
+     * Formats chat turns using the loaded GGUF model's native chat template (avoiding Llamatik's
+     * hardcoded English `CONTEXT:`/`QUESTION:` wrapper and Gemma `<start_of_turn>system` mismatch).
+     */
+    private fun formatLlamaChatPrompt(
+        modelPath: String,
+        systemPrompt: String,
+        userPrompt: String,
+        assistantPrefill: String,
+    ): String {
+        val template = runCatching { LlamaBridge.getModelChatTemplate() }.getOrNull().orEmpty()
+        val isGemma = modelPath.lowercase().contains("gemma") || template.contains("<start_of_turn>")
+        val messages = if (isGemma) {
+            listOf("user" to "$systemPrompt\n\n$userPrompt")
+        } else {
+            listOf("system" to systemPrompt, "user" to userPrompt)
+        }
+        val rendered = runCatching {
+            LlamaBridge.applyChatTemplate(messages, true)
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+
+        val base = rendered ?: if (isGemma) {
+            "<start_of_turn>user\n$systemPrompt\n\n$userPrompt<end_of_turn>\n<start_of_turn>model\n"
+        } else {
+            "<|im_start|>system\n$systemPrompt<|im_end|>\n<|im_start|>user\n$userPrompt<|im_end|>\n<|im_start|>assistant\n"
+        }
+        return if (assistantPrefill.isNotEmpty()) base + assistantPrefill else base
     }
 
     private fun runLlamaCppKeywordExpansion(query: String, modelPath: String): String {
@@ -507,25 +880,107 @@ class LocalAiRuntime(context: Context) : TranscriptionEngine, SummarizationEngin
 
     private fun summarizeWithLiteRt(
         transcript: String,
+        segments: List<com.recall.data.TranscriptSegment>,
         callTitle: String,
+        detectedLanguage: String?,
+        summaryLanguageSetting: String,
         modelPath: String,
         backendPreference: LlmBackendPreference,
     ): SummaryResult {
-        val contextBlock = SummaryParser.prepareContext(transcript, maxChars = 6_000)
-        val prompt = buildString {
-            appendLine(SummaryParser.SYSTEM_PROMPT)
-            appendLine()
-            appendLine(SummaryParser.buildUserPrompt(callTitle))
-            appendLine()
-            append(contextBlock)
-        }
-        val raw = runLiteRtPrompt(
-            prompt = prompt,
+        val bundle = SummaryPromptBuilder.build(
+            segments = segments,
+            fallbackTranscript = transcript,
+            callTitle = callTitle,
+            detectedLanguage = detectedLanguage,
+            summaryLanguageSetting = summaryLanguageSetting,
+            maxContextChars = 5_000,
+        )
+        val prompt1 = "${bundle.systemPrompt}\n\n${bundle.userPrompt}"
+        val prompt2 = "${bundle.systemPrompt}\n\n${bundle.userPrompt}${bundle.retryReminder}"
+        return runLiteRtSummarize(
+            prompt1 = prompt1,
+            prompt2 = prompt2,
+            targetLanguage = bundle.language,
             modelPath = modelPath,
             backendPreference = backendPreference,
             maxTokens = 2048,
         )
-        return SummaryParser.parse(raw)
+    }
+
+    private fun runLiteRtSummarize(
+        prompt1: String,
+        prompt2: String,
+        targetLanguage: SummaryLanguage,
+        modelPath: String,
+        backendPreference: LlmBackendPreference,
+        maxTokens: Int,
+    ): SummaryResult {
+        val modelFile = File(modelPath)
+        val soc = AiCapabilities.deviceSocModel()
+        val resolved = AiCapabilities.resolveLiteRtBackend(
+            preference = backendPreference,
+            socModel = soc,
+            modelFileName = modelFile.name,
+        )
+
+        val candidates = when (resolved) {
+            ResolvedLiteRtBackend.NPU -> {
+                if (AiCapabilities.hasExtractedTensorNpuDispatch(appContext)) {
+                    listOf(ResolvedLiteRtBackend.NPU, ResolvedLiteRtBackend.CPU)
+                } else {
+                    DiagLog.log("ai: litert npu dispatch lib missing, falling back to CPU")
+                    listOf(ResolvedLiteRtBackend.CPU)
+                }
+            }
+            ResolvedLiteRtBackend.GPU -> listOf(ResolvedLiteRtBackend.GPU, ResolvedLiteRtBackend.CPU)
+            ResolvedLiteRtBackend.CPU -> listOf(ResolvedLiteRtBackend.CPU)
+        }
+
+        var lastError: Throwable? = null
+        for (choice in candidates) {
+            try {
+                val backend = when (choice) {
+                    ResolvedLiteRtBackend.NPU -> Backend.NPU(appContext.applicationInfo.nativeLibraryDir)
+                    ResolvedLiteRtBackend.GPU -> Backend.GPU()
+                    ResolvedLiteRtBackend.CPU -> Backend.CPU()
+                }
+                val cacheDir = File(appContext.cacheDir, "litert_${modelFile.name.hashCode()}_${choice.name}").apply {
+                    mkdirs()
+                }
+                DiagLog.log("ai: llm litert-lm init (${modelFile.name}, backend=${choice.name}, lang=${targetLanguage.name})")
+                val cfg = EngineConfig(
+                    modelPath = modelFile.absolutePath,
+                    backend = backend,
+                    cacheDir = cacheDir.absolutePath,
+                    maxNumTokens = maxTokens,
+                )
+                Engine(cfg).use { engine ->
+                    engine.initialize()
+                    val raw1 = engine.createConversation().use { conv ->
+                        conv.sendMessage(prompt1).toString()
+                    }
+                    val result1 = SummaryParser.parse(raw1)
+                    if (SummaryLanguageValidator.matches(result1, targetLanguage)) return result1
+
+                    DiagLog.log("ai: litert summary language mismatch (target=${targetLanguage.name}), retrying")
+                    val raw2 = engine.createConversation().use { conv ->
+                        conv.sendMessage(prompt2).toString()
+                    }
+                    val result2 = SummaryParser.parse(raw2)
+                    return when {
+                        SummaryLanguageValidator.matches(result2, targetLanguage) -> result2
+                        SummaryLanguageValidator.targetScriptScore(result2, targetLanguage) >
+                            SummaryLanguageValidator.targetScriptScore(result1, targetLanguage) &&
+                            result2.summary.isNotBlank() -> result2
+                        else -> result1
+                    }
+                }
+            } catch (t: Throwable) {
+                lastError = t
+                DiagLog.log("ai: litert-lm ${choice.name} failed (${t.javaClass.simpleName}), trying fallback")
+            }
+        }
+        throw IllegalStateException("LiteRT-LM failed for ${modelFile.name}", lastError)
     }
 
     private fun runLiteRtPrompt(

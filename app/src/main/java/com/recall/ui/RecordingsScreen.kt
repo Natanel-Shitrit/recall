@@ -394,9 +394,9 @@ fun RecordingsScreen(
     val onShowMetadata = remember { { rec: Recording -> inspectingMetadata = rec } }
     val onOpenAiNotes = remember { { rec: Recording -> inspectingAiNotesId = rec.id } }
     val onProcessAi = remember(app, scope) {
-        { rec: Recording, force: Boolean ->
+        { rec: Recording, force: Boolean, skipConditioning: Boolean ->
             scope.launch(Dispatchers.IO) {
-                app.aiCoordinator.enqueueRecording(rec.id, force = force)
+                app.aiCoordinator.enqueueRecording(rec.id, force = force, skipConditioning = skipConditioning)
             }
             Unit
         }
@@ -1441,7 +1441,7 @@ private fun ExpandedCallControls(
     aiState: ProcessingState,
     player: PlayerController,
     onOpenAiNotes: (Recording) -> Unit,
-    onProcessAi: (Recording, Boolean) -> Unit,
+    onProcessAi: (Recording, Boolean, Boolean) -> Unit,
     onProcessNow: (Recording) -> Unit,
     onOpenSettings: () -> Unit,
     onCallBack: (Recording) -> Unit,
@@ -1463,7 +1463,7 @@ private fun ExpandedCallControls(
             hasSttModel = hasSttModel,
             aiState = aiState,
             onOpenAiNotes = { onOpenAiNotes(recording) },
-            onProcessAi = { onProcessAi(recording, false) },
+            onProcessAi = { onProcessAi(recording, false, false) },
             onProcessNow = { onProcessNow(recording) },
             onOpenSettings = onOpenSettings,
         )
@@ -1769,8 +1769,16 @@ private fun SpaciousPlayerBar(
     player: PlayerController,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isCurrent = player.currentId == recording.id
     val playing = isCurrent && player.isPlaying
+    val isProcessedActive = isCurrent && player.playingProcessed
+    var processedUri by remember(recording.id, recording.lastModified) { mutableStateOf<Uri?>(null) }
+    var preparingProcessed by remember(recording.id, recording.lastModified) { mutableStateOf(false) }
+
+    val activeUri = if (isProcessedActive && processedUri != null) processedUri!! else recording.contentUri
+    val activeProcessedFlag = isProcessedActive && processedUri != null
+
     val duration = (if (isCurrent && player.durationMs > 0) player.durationMs.toLong() else recording.durationMs)
         .coerceAtLeast(1L)
     var dragging by remember(recording.id) { mutableStateOf(false) }
@@ -1797,7 +1805,7 @@ private fun SpaciousPlayerBar(
                 if (isCurrent) {
                     player.seekTo(recording.id, targetMs)
                 } else {
-                    player.playFrom(context, recording.id, recording.contentUri, targetMs)
+                    player.playFrom(context, recording.id, activeUri, targetMs, isProcessed = activeProcessedFlag)
                 }
                 dragging = false
             },
@@ -1850,7 +1858,7 @@ private fun SpaciousPlayerBar(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 FilledTonalIconButton(
-                    onClick = { player.skipBy(context, recording.id, recording.contentUri, -10_000) },
+                    onClick = { player.skipBy(context, recording.id, activeUri, -10_000, isProcessed = activeProcessedFlag) },
                     modifier = Modifier.size(40.dp),
                 ) {
                     Icon(
@@ -1861,7 +1869,7 @@ private fun SpaciousPlayerBar(
                 }
 
                 FilledIconButton(
-                    onClick = { player.toggle(context, recording.id, recording.contentUri) },
+                    onClick = { player.toggle(context, recording.id, activeUri, isProcessed = activeProcessedFlag) },
                     modifier = Modifier.size(50.dp),
                 ) {
                     AnimatedContent(
@@ -1881,7 +1889,7 @@ private fun SpaciousPlayerBar(
                 }
 
                 FilledTonalIconButton(
-                    onClick = { player.skipBy(context, recording.id, recording.contentUri, 10_000) },
+                    onClick = { player.skipBy(context, recording.id, activeUri, 10_000, isProcessed = activeProcessedFlag) },
                     modifier = Modifier.size(40.dp),
                 ) {
                     Icon(
@@ -1892,7 +1900,66 @@ private fun SpaciousPlayerBar(
                 }
             }
 
-            Spacer(Modifier.width(44.dp))
+            // A/B toggle between Original recording and DSP-conditioned 16 kHz audio fed to AI
+            Box(
+                modifier = Modifier
+                    .clip(PillShape)
+                    .background(
+                        if (isProcessedActive) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
+                        }
+                    )
+                    .clickable(enabled = !preparingProcessed) {
+                        if (isProcessedActive) {
+                            player.switchSource(context, recording.id, recording.contentUri, isProcessed = false)
+                        } else {
+                            val cached = processedUri
+                            if (cached != null) {
+                                player.switchSource(context, recording.id, cached, isProcessed = true)
+                            } else {
+                                preparingProcessed = true
+                                scope.launch {
+                                    val wavFile = runCatching {
+                                        kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                            com.recall.ai.AudioWavDecoder.getOrCreateConditionedPreviewWav(
+                                                context = context,
+                                                recordingId = recording.id,
+                                                sourceUri = recording.contentUri,
+                                                sourceLastModified = recording.lastModified,
+                                            )
+                                        }
+                                    }.getOrNull()
+                                    preparingProcessed = false
+                                    if (wavFile != null) {
+                                        val uri = Uri.fromFile(wavFile)
+                                        processedUri = uri
+                                        player.switchSource(context, recording.id, uri, isProcessed = true)
+                                    } else {
+                                        Toast.makeText(context, "Could not prepare DSP audio preview", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    text = when {
+                        preparingProcessed -> "DSP…"
+                        isProcessedActive -> "AI DSP"
+                        else -> "Orig"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isProcessedActive) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
         }
     }
 }

@@ -317,13 +317,23 @@ fun AiSettingsSection(modifier: Modifier = Modifier) {
 
             AiDivider()
 
-            // 2b. Speaker Separation (Diarization) slot (pyannote + 3D-Speaker ONNX folder)
+            // 2b. Speaker Separation (Diarization) slot (reverb/pyannote + TitaNet/WeSpeaker/3D-Speaker ONNX folder)
+            val diarBadge = diarizationDescriptor?.let { d ->
+                val segLabel = if (d.segmentationPath.lowercase().contains("reverb")) "reverb" else "pyannote"
+                val embLower = d.embeddingPath.lowercase()
+                val embLabel = when {
+                    embLower.contains("titanet") -> "TitaNet"
+                    embLower.contains("wespeaker") || embLower.contains("resnet") -> "WeSpeaker"
+                    else -> "3D-Speaker"
+                }
+                "$segLabel · $embLabel · Auto"
+            }
             ModelSlotBlock(
                 title = "Speaker Separation",
-                badge = if (diarizationDescriptor != null) "pyannote · 3D-Speaker" else null,
+                badge = diarBadge,
                 modelName = settings.diarizationModelName,
                 sizeBytes = diarizationSize,
-                placeholder = "Optional: import a sherpa-onnx diarization folder (pyannote segmentation + speaker embedding .onnx, ~28 MB) to separate speakers into chat bubbles.",
+                placeholder = "Optional: import a sherpa-onnx diarization folder (reverb / pyannote FP32 + TitaNet / WeSpeaker .onnx) to automatically identify every speaker in the call.",
                 importing = importingSlot == ModelSlot.DIARIZATION,
                 actions = {
                     FilledTonalButton(
@@ -344,38 +354,6 @@ fun AiSettingsSection(modifier: Modifier = Modifier) {
                     }
                 },
             )
-
-            AnimatedVisibility(visible = settings.hasDiarizationModel) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                ) {
-                    Text(
-                        text = "Expected callers (2 speakers recommended for phone calls)",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        val speakerChoices = listOf(
-                            2 to "2 speakers",
-                            3 to "3 speakers",
-                            0 to "Auto-detect",
-                        )
-                        for ((count, label) in speakerChoices) {
-                            FilterChip(
-                                selected = settings.diarizationSpeakers == count,
-                                onClick = { app.settings.update { it.copy(diarizationSpeakers = count) } },
-                                label = { Text(label) },
-                            )
-                        }
-                    }
-                }
-            }
 
             AiDivider()
 
@@ -409,6 +387,38 @@ fun AiSettingsSection(modifier: Modifier = Modifier) {
                     }
                 },
             )
+
+            AnimatedVisibility(visible = settings.hasLlmModel) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                ) {
+                    Text(
+                        text = "Summary language",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val langChoices = listOf(
+                            "auto" to "Match call",
+                            "he" to "עברית",
+                            "en" to "English",
+                        )
+                        for ((code, label) in langChoices) {
+                            FilterChip(
+                                selected = settings.summaryLanguage == code,
+                                onClick = { app.settings.update { it.copy(summaryLanguage = code) } },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                }
+            }
 
             AnimatedVisibility(visible = llmFormat == LlmModelFormat.LITERT_LM) {
                 Column(
