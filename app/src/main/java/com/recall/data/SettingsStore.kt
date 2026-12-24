@@ -20,11 +20,13 @@ data class AppSettings(
     val folderDisplayName: String? = null,
     /** Also scan MediaStore audio under Recordings/CallRecordings when permission is granted. */
     val useMediaStoreScan: Boolean = true,
+    /** Whether the initial guided setup flow has been completed (auto-true for existing installs with a folder). */
+    val setupCompleted: Boolean = false,
     /** The user chose "Not now" for the optional setup items on the home screen. */
     val hideSetupHints: Boolean = false,
     /** Use wallpaper Material You dynamic colors instead of Recall's default soft sage theme. */
     val useDynamicColor: Boolean = false,
-    // --- On-device AI settings (100% offline, locally imported models) ---
+    // --- On-device AI settings (100% offline inference, optional SHA-256 model downloads) ---
     /** Path to either a sherpa-onnx model directory (Parakeet / Whisper ONNX) or a Whisper `.bin` file. */
     val sttModelPath: String? = null,
     val sttModelName: String? = null,
@@ -38,7 +40,7 @@ data class AppSettings(
     val llmBackend: LlmBackendPreference = LlmBackendPreference.AUTO,
     /** Output language for summaries & key points (`"auto"` = match call, `"he"` = Hebrew, `"en"` = English). */
     val summaryLanguage: String = "auto",
-    /** Path to a `.gguf` embedding model (e.g. `nomic-embed-text-v1.5.Q4_K_M.gguf`) for semantic search. */
+    /** Path to a `.gguf` embedding model (e.g. `bge-m3-Q4_K_M.gguf`) for semantic search. */
     val embedModelPath: String? = null,
     val embedModelName: String? = null,
     /** Optional folder containing segmentation ONNX + speaker embedding ONNX for automatic speaker separation. */
@@ -46,6 +48,8 @@ data class AppSettings(
     val diarizationModelName: String? = null,
     /** 0 = automatic multi-speaker discovery (default). */
     val diarizationSpeakers: Int = 0,
+    /** Re-fingerprint > 3 s turns in sliding windows to catch mid-turn speaker takeovers. */
+    val enableVoiceSplit: Boolean = true,
     /** Automatically queue newly synced calls for on-device AI processing when an STT model is configured. */
     val autoProcessNewCalls: Boolean = false,
     /** Require the phone to be charging before WorkManager starts background AI jobs. */
@@ -55,6 +59,7 @@ data class AppSettings(
     val hasLlmModel: Boolean get() = !llmModelPath.isNullOrBlank()
     val hasEmbedModel: Boolean get() = !embedModelPath.isNullOrBlank()
     val hasDiarizationModel: Boolean get() = !diarizationModelPath.isNullOrBlank()
+    val hasAnyAiModel: Boolean get() = hasSttModel || hasLlmModel || hasEmbedModel || hasDiarizationModel
 }
 
 class SettingsStore(context: Context) {
@@ -68,10 +73,18 @@ class SettingsStore(context: Context) {
         val backend = runCatching {
             LlmBackendPreference.valueOf(backendRaw ?: d.llmBackend.name)
         }.getOrDefault(d.llmBackend)
+        val folderUri = prefs.getString("folderTreeUri", d.folderTreeUri)
+        val setupDone = if (prefs.contains("setupCompleted")) {
+            prefs.getBoolean("setupCompleted", false)
+        } else {
+            // Existing installs that already configured a folder skip first-run setup seamlessly.
+            !folderUri.isNullOrBlank()
+        }
         return AppSettings(
-            folderTreeUri = prefs.getString("folderTreeUri", d.folderTreeUri),
+            folderTreeUri = folderUri,
             folderDisplayName = prefs.getString("folderDisplayName", d.folderDisplayName),
             useMediaStoreScan = prefs.getBoolean("useMediaStoreScan", d.useMediaStoreScan),
+            setupCompleted = setupDone,
             hideSetupHints = prefs.getBoolean("hideSetupHints", d.hideSetupHints),
             useDynamicColor = prefs.getBoolean("useDynamicColor", d.useDynamicColor),
             sttModelPath = prefs.getString("sttModelPath", d.sttModelPath),
@@ -87,6 +100,7 @@ class SettingsStore(context: Context) {
             diarizationModelPath = prefs.getString("diarizationModelPath", d.diarizationModelPath),
             diarizationModelName = prefs.getString("diarizationModelName", d.diarizationModelName),
             diarizationSpeakers = prefs.getInt("diarizationSpeakers", d.diarizationSpeakers),
+            enableVoiceSplit = prefs.getBoolean("enableVoiceSplit", d.enableVoiceSplit),
             autoProcessNewCalls = prefs.getBoolean("autoProcessNewCalls", d.autoProcessNewCalls),
             processOnlyWhileCharging = prefs.getBoolean("processOnlyWhileCharging", d.processOnlyWhileCharging),
         )
@@ -99,6 +113,7 @@ class SettingsStore(context: Context) {
             .putString("folderTreeUri", v.folderTreeUri)
             .putString("folderDisplayName", v.folderDisplayName)
             .putBoolean("useMediaStoreScan", v.useMediaStoreScan)
+            .putBoolean("setupCompleted", v.setupCompleted)
             .putBoolean("hideSetupHints", v.hideSetupHints)
             .putBoolean("useDynamicColor", v.useDynamicColor)
             .putString("sttModelPath", v.sttModelPath)
@@ -114,6 +129,7 @@ class SettingsStore(context: Context) {
             .putString("diarizationModelPath", v.diarizationModelPath)
             .putString("diarizationModelName", v.diarizationModelName)
             .putInt("diarizationSpeakers", v.diarizationSpeakers)
+            .putBoolean("enableVoiceSplit", v.enableVoiceSplit)
             .putBoolean("autoProcessNewCalls", v.autoProcessNewCalls)
             .putBoolean("processOnlyWhileCharging", v.processOnlyWhileCharging)
             .apply()

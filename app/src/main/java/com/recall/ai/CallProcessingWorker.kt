@@ -46,10 +46,11 @@ class CallProcessingWorker(
                 runCatching { setForeground(buildForegroundInfo(index + 1, recordingIds.size)) }
                 when (mode) {
                     MODE_REINDEX_EMBEDDINGS -> coordinator.reindexRecordingEmbeddings(id)
+                    MODE_RESUMMARIZE -> coordinator.resummarizeRecordingNow(id)
                     else -> coordinator.processRecordingNow(
                         recordingId = id,
                         force = inputData.getBoolean(KEY_FORCE, false),
-                        skipConditioning = inputData.getBoolean(KEY_SKIP_CONDITIONING, false),
+                        skipConditioning = inputData.getBoolean(KEY_SKIP_CONDITIONING, true),
                     )
                 }
             }
@@ -111,6 +112,7 @@ class CallProcessingWorker(
         const val KEY_SKIP_CONDITIONING = "skip_conditioning"
         const val MODE_PROCESS_SINGLE = "process"
         const val MODE_REINDEX_EMBEDDINGS = "reindex_embeddings"
+        const val MODE_RESUMMARIZE = "resummarize"
 
         private const val CHANNEL_ID = "recall_ai_processing"
         private const val NOTIFICATION_ID = 4102

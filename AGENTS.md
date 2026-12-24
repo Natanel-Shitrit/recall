@@ -8,7 +8,7 @@ This repository (`Natanel-Shitrit/recall`, Android app ID `com.recall`) is a for
 
 Preserve these invariants unless the user explicitly asks to change them:
 
-1. **No `android.permission.INTERNET`** in `app/src/main/AndroidManifest.xml`. Audio decoding, Whisper transcription, LLM summarization, and semantic search run strictly on-device with locally imported model files.
+1. **Offline-by-default privacy + user-controlled GrapheneOS Network toggle.** `app/src/main/AndroidManifest.xml` declares `android.permission.INTERNET` + `ACCESS_NETWORK_STATE` strictly for **explicit, user-initiated, SHA-256-verified AI model downloads** from pinned URLs (`ModelCatalog.kt` / `ModelDownloadWorker.kt`). Zero background network traffic, zero telemetry, zero cloud APIs. Recall surfaces live OS offline/online status (`NetworkGuard.kt`), 1-tap **Enable / Disable Network in App Info** (`ACTION_APPLICATION_DETAILS_SETTINGS`), an amber post-download reminder to turn Network back off, and a green **100% Offline · Network Off** badge when revoked. Local file/folder import always remains available as an air-gapped fallback.
 2. **No recording / microphone / accessibility / Shizuku permissions.** GrapheneOS's native Dialer handles recording; Recall is read/playback/inspection/AI-notes only (unless the user explicitly opts into a separate VoIP-only flavor later).
 3. **GrapheneOS-friendly storage access.** Primary access is via SAF (`ACTION_OPEN_DOCUMENT_TREE` persisted URI for `Recordings/CallRecordings`) with an optional `MediaStore` fallback (`READ_MEDIA_AUDIO` / GrapheneOS Storage Scopes). Never require `MANAGE_EXTERNAL_STORAGE`.
 4. **No Google Play Services / AICore dependency.** Everything runs via standard Android APIs + open-source native libraries.
@@ -29,6 +29,17 @@ Preserve these invariants unless the user explicitly asks to change them:
 - **PR #9 (`feat/ai-runtime-layer`)**: Pluggable on-device AI runtime layer (`sherpa-onnx:2.0.3`, `com.llamatik:core-android:2.5.2`, `litertlm-android:0.20.1`, `litert-npu-runtime-google-tensor:2.4.1`, AndroidX `WorkManager`), `AiCapabilities`, `LocalAiRuntime`, `AudioWavDecoder`, `ModelManager`, `SummaryParser`, `TranscriptChunker`, `SmartSearchEngine`, `CallProcessingWorker`, `CallProcessingCoordinator`, SQLite v3→v4 migration, and manifest `tools:node="remove"` guard for `INTERNET`. *(Superseded PR #3, which was closed.)*
 - **PR #10 (`feat/ai-notes-smart-search-ui`)**: Complete on-device AI UX, speaker separation, fine-grained seeking, persistent WorkManager queue with power constraints + "Process now" override (`AiPowerConstraint.kt`), live granular AI progress UI, and real-time streaming `DiagnosticsScreen` (`DiagLog.lines` `StateFlow`).
 - **PR #11 (`feat/recall-branding-cleanup`)**: Migrated package from `io.github.joroizin.callrecorder` → `com.recall`, softened Material 3 sage tonal palette, and cleaned up branding/repo metadata (`Natanel-Shitrit/recall`).
+
+### Active Branch (`feat/recall-v2`)
+- **Recall v2 — Clean Multi-Screen Architecture, Offline-by-Default Model Downloader, Tier 1 + #8 + #9 & Automated Testing:**
+  - **Offline-by-Default Network Guard & Independent SHA-256 Model Downloader (`NetworkGuard.kt`, `ModelCatalog.kt`, `ModelDownloadWorker.kt`, `SetupScreen.kt`):** Longhand-inspired numbered initial Setup (`01 Recordings folder` → `02 Network access` → `03 Speech-to-Text` → `04 Speaker Separation` → `05 Call Summaries` → `06 Smart Search` → `07 Optional Caller Names & Notifications`). Independent Wi-Fi resumable HTTP Range + SHA-256-verified downloads for Hebrew `ivrit.ai` Turbo hybrid ONNX (`models-he-1`), `Parakeet TDT 0.6B v3`, `Reverb v1 + TitaNet-Large`, `Gemma 3 4B IT Q4_K_M`, and `bge-m3 Q4_K_M`, with live offline/online status + 1-tap App Info Network toggle + amber reminder to turn Network back off.
+  - **Clean Multi-Screen UI (`CallsScreen.kt`, `CallDetailScreen.kt`, `PlayerBar.kt`, `FastScroller.kt`, `RecordingDialogs.kt`, `CorrectionsScreen.kt`, `SettingsScreen.kt`, `AiSettingsSection.kt`, `MainActivity.kt`):** Replaced the 2,658-line `RecordingsScreen.kt` and 1,819-line `AiNotesSheet.kt` monoliths and removed DSP A/B lab clutter (`skipConditioning = true` by default). Unmistakable transcribed (`topic` + `Notes` pill) vs. untranscribed (`Not transcribed`) rows, app-scoped non-blocking `PlayerController` (`prepareAsync()`, audio focus, `ACTION_AUDIO_BECOMING_NOISY`) docked in `CallDetailScreen` so playback works immediately even before transcribing, always-available one-tap **Cancel** during transcription & summarization, and right-edge **Fast-Scroll Month Scrubber** (`#8`).
+  - **Speaker Voiceprints ("Me" → "You"), AI Topics, Inline Editing, Common Corrections, Contact Filter, Export & `VoiceSplit` (`VoiceProfile.kt`, `TranscriptEditing.kt`, `RecordingStore.kt` v5, `AiEngines.kt`):**
+    - SQLite v4→v5 migration with WAL mode, off-main-thread `initAsync()`, cached chunks, `topic` (`TOPIC:`/`נושא:`), `owner_speaker`/`owner_manual`, `edited_at`, `speaker_names`, `speaker_voices`, and `corrections` tables.
+    - Mark `"Me"` once → local `TitaNet-Large` voiceprint (`filesDir/my_voiceprint.bin`) labels you `"You"` across past & future calls + speaker rename + `"Same person as…"` merge.
+    - Long-press turn to edit text, split turn at any word, reassign speaker, or copy; manage automatic **Common Corrections** dictionary (`CorrectionsScreen`) with retroactive apply; tap avatar for `"Calls with …"` contact filter; export clean Markdown (`.md`) or Plain Text (`.txt`).
+    - `0.5 s` trailing silence before `sherpa-onnx` diarization (preventing native boundary crashes) + toggleable **`VoiceSplit`** (`#9`) sliding 1.5 s window mid-turn takeover splitting.
+  - **Automated Agent Testing & Eval Harness (`RecallUiScreenshotTest.kt`, `CallProcessingCoordinatorTest.kt`, `VoiceProfileAndSplitTest.kt`, `TranscriptEditingTest.kt`, `ModelCatalogTest.kt`, `tools/device_smoke.sh`, `tools/eval_hebrew.py`):** Robolectric + Compose UI Test suite renders 7 PNG screenshots (`app/build/screenshots/`) for agent visual inspection (including Hebrew RTL), tests fake-engine pipeline/voiceprint/cancel flows, and provides ADB smoke + Hebrew WER/CER evaluation scripts.
 
 ### Open PRs
 - **PR #12 (`feat/audio-dsp-summary-lang-auto-diarization`)**: Major audio DSP, Hebrew Whisper DTW & truncation fixes, automatic multi-speaker diarization, Silero VAD, and summary language consistency upgrades (full research, export recipe & field results in [`docs/research/audio-stt-diarization-summary-quality.md`](docs/research/audio-stt-diarization-summary-quality.md)):
@@ -123,31 +134,13 @@ Preserve these invariants unless the user explicitly asks to change them:
 
 ---
 
-## 6. Ideas & Roadmap for Next Agents
+## 6. Ideas & Roadmap (Optional Later Backlog)
 
-### High-Value Next Features
-1. **"Ask My Calls" (Local RAG Q&A across call history)**
-   - Feed top 5–8 `SearchHit` chunks from `SmartSearchEngine` into `LlamaBridge.generateWithContext(...)` with explicit `[Call #id @ MM:SS]` citations, showing a synthesized answer above search results with clickable timestamp jumps.
-
-2. **Structured Action Item & Entity Extraction**
-   - Extract dates/appointments, addresses, prices, and follow-ups via `LlamaBridge.generateJsonWithContext`, rendered as 1-tap action chips (**Add to Calendar**, **Copy**, **Open in Maps**).
-
-3. **Auto-Tagging & Smart Categories**
-   - Assign 1–3 concise tags (`Work`, `Medical`, `Finance`, `Delivery`, `Family`, `Important`) and add tag filter chips at the top of `RecordingsScreen` (favorites/starring is already implemented).
-
-4. **Contact History Timeline & Pre-Call "Catch-Up" Brief**
-   - Tapping a contact opens their chronological call timeline plus an on-demand local LLM brief summarizing the last 3–5 calls before calling back.
-
-### Quality-of-Life & Privacy Enhancements
-5. **Upgraded Audio Player (`PlayerController.kt` + `RecordingsScreen.kt`)**
-   - Add `±10s` skip buttons, lightweight amplitude waveform scrubber, and optional skip-silence.
-
-6. **Markdown Export & "Keep Notes, Purge Audio"**
-   - Export call metadata + summary + key points + timestamped transcript to `.md` via `CreateDocument("text/markdown")` (great for Obsidian / Logseq / Nextcloud Notes).
-   - Optionally archive text notes when the underlying audio file is deleted from `Recordings/CallRecordings` to save phone storage.
-
-7. **Encrypted Local Database (Optional)**
-   - Wrap `call_notes.db` with SQLCipher + Android Keystore-backed key if transcripts/summaries should be encrypted independently of OS file-based encryption.
-
-8. **Optional VoIP-Only Recording Flavor (Only If Requested Later)**
-   - Keep the default GrapheneOS APK permission-minimal; if VoIP recording is ever wanted later, isolate it in a separate opt-in build flavor referencing `upstream/main`.
+1. **Auto-transcribe right after calls (`#7`, optional):** Opt-in `READ_PHONE_STATE` receiver triggering sync + transcription shortly after a call ends (currently avoided to keep permissions minimal; GrapheneOS users can enable auto-process on app open/sync).
+2. **Optional WAV → AAC audio shrinking (`#10`, optional):** Compress uncompressed `.wav` recordings after transcription to save storage, strictly opt-in and off by default.
+3. **Contact voiceprints beyond `"Me"`:** Store per-contact voiceprints locally to recognize frequent callers automatically across multi-speaker calls.
+4. **"Ask My Calls" (Local RAG Q&A across call history):** Feed top 5–8 `SearchHit` chunks from `SmartSearchEngine` into `LlamaBridge.applyChatTemplate` + `LlamaBridge.generate` with `[Call #id @ MM:SS]` citations and clickable timestamp jumps.
+5. **Standalone `whisper.cpp` JNI (`KleidiAI` + `Vulkan`):** Optional NDK wrapper (`-DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON`) to unlock fast `ivrit-ai/whisper-large-v3` (32-layer decoder) for charging/overnight mode.
+6. **Encrypted Local Database (Optional SQLCipher):** Wrap `call_notes.db` with SQLCipher + Android Keystore key if extra app-layer DB encryption beyond OS FBE is desired.
+7. **Structured Action Item & Entity Extraction / Auto-Tagging:** Extract dates, addresses, and follow-ups as 1-tap chips (Add to Calendar / Open in Maps).
+8. **Optional VoIP-Only Recording Flavor:** Keep default GrapheneOS APK permission-minimal; if VoIP recording is ever wanted later, isolate in an opt-in flavor.

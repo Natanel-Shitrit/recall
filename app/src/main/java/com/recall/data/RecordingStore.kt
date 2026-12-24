@@ -6,8 +6,15 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import androidx.compose.runtime.Immutable
+import com.recall.ai.CommonCorrectionsEngine
+import com.recall.ai.CorrectionRule
+import com.recall.ai.TranscriptEditOps
+import com.recall.ai.VoiceMatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
@@ -181,10 +188,14 @@ data class Recording(
     val segments: List<TranscriptSegment> = emptyList(),
     val language: String? = null,
     val summary: String? = null,
+    val topic: String? = null,
     val keyPoints: List<String> = emptyList(),
     val aiStatus: AiStatus = AiStatus.NONE,
     val aiError: String? = null,
     val aiProcessedAt: Long = 0L,
+    val ownerSpeaker: Int? = null,
+    val ownerManual: Boolean = false,
+    val editedAt: Long = 0L,
 ) {
     val contentUri: Uri get() = Uri.parse(uri)
 
@@ -198,18 +209,53 @@ data class Recording(
 }
 
 /** Local SQLite index over GrapheneOS native call recordings and on-device AI transcripts/summaries/chunks. */
-class RecordingStore(context: Context) {
-    private val db = Db(context.applicationContext)
+class RecordingStore(
+    context: Context,
+    eagerLoad: Boolean = false,
+    dbName: String = "call_notes.db",
+) {
+    private val db = Db(context.applicationContext, dbName)
     private val _recordings = MutableStateFlow<List<Recording>>(emptyList())
     val recordings: StateFlow<List<Recording>> = _recordings
 
+    private val _speakerNames = MutableStateFlow<Map<Long, Map<Int, String>>>(emptyMap())
+    val speakerNames: StateFlow<Map<Long, Map<Int, String>>> = _speakerNames
+
+    private val _corrections = MutableStateFlow<List<CorrectionRule>>(emptyList())
+    val corrections: StateFlow<List<CorrectionRule>> = _corrections
+
+    private val _loaded = MutableStateFlow(false)
+    val loaded: StateFlow<Boolean> = _loaded
+
+    @Volatile
+    private var cachedChunks: List<TranscriptChunk>? = null
+
     init {
+        if (eagerLoad) {
+            ensureLoaded()
+        }
+    }
+
+    /** Loads initial SQLite state off the main thread during app startup. */
+    fun initAsync(scope: CoroutineScope) {
+        scope.launch(Dispatchers.IO) {
+            ensureLoaded()
+        }
+    }
+
+    @Synchronized
+    fun ensureLoaded() {
+        if (_loaded.value) return
         db.writableDatabase
         reload()
+        reloadSpeakerNames()
+        reloadCorrections()
+        _loaded.value = true
     }
 
     /** Returns an in-memory URI -> Recording snapshot for fast incremental scanning. */
     fun existingByUriSnapshot(): Map<String, Recording> {
+        ensureLoaded()
         val current = _recordings.value
         val map = HashMap<String, Recording>(current.size * 2)
         for (rec in current) {
@@ -218,7 +264,10 @@ class RecordingStore(context: Context) {
         return map
     }
 
-    fun getById(id: Long): Recording? = _recordings.value.firstOrNull { it.id == id }
+    fun getById(id: Long): Recording? {
+        ensureLoaded()
+        return _recordings.value.firstOrNull { it.id == id }
+    }
 
     /** Synchronizes the SQLite index with files currently discovered in `Recordings/CallRecordings`. */
     @Synchronized
@@ -291,8 +340,12 @@ class RecordingStore(context: Context) {
                                 putNull("transcript")
                                 putNull("transcript_segments")
                                 putNull("language")
+                                putNull("topic")
                                 putNull("summary")
                                 putNull("key_points")
+                                putNull("owner_speaker")
+                                put("owner_manual", 0)
+                                put("edited_at", 0L)
                                 put("ai_status", AiStatus.NONE.name)
                                 putNull("ai_error")
                                 put("ai_processed_at", 0L)
@@ -301,7 +354,9 @@ class RecordingStore(context: Context) {
                         wdb.update(TABLE, cv, "id = ?", arrayOf(existing.id.toString()))
                         if (contentChanged) {
                             wdb.delete(CHUNKS_TABLE, "recording_id = ?", arrayOf(existing.id.toString()))
+                            wdb.delete(SPEAKER_VOICES_TABLE, "recording_id = ?", arrayOf(existing.id.toString()))
                             deleteFtsRow(wdb, existing.id)
+                            cachedChunks = null
                         }
                         changed = true
                     }
@@ -311,8 +366,11 @@ class RecordingStore(context: Context) {
             for ((uri, meta) in existingByUri) {
                 if (uri !in seenUris) {
                     wdb.delete(CHUNKS_TABLE, "recording_id = ?", arrayOf(meta.id.toString()))
+                    wdb.delete(SPEAKER_NAMES_TABLE, "recording_id = ?", arrayOf(meta.id.toString()))
+                    wdb.delete(SPEAKER_VOICES_TABLE, "recording_id = ?", arrayOf(meta.id.toString()))
                     deleteFtsRow(wdb, meta.id)
                     wdb.delete(TABLE, "id = ?", arrayOf(meta.id.toString()))
+                    cachedChunks = null
                     changed = true
                 }
             }
@@ -321,7 +379,10 @@ class RecordingStore(context: Context) {
         } finally {
             wdb.endTransaction()
         }
-        if (changed) reload()
+        if (changed) {
+            reload()
+            reloadSpeakerNames()
+        }
         return newIds
     }
 
@@ -450,31 +511,42 @@ class RecordingStore(context: Context) {
     /** Clears all saved AI notes, segments, chunks, and FTS entry for [id] before a forced re-process. */
     @Synchronized
     fun clearAiNotes(id: Long) {
+        ensureLoaded()
         val wdb = db.writableDatabase
         wdb.beginTransaction()
         try {
-            val cv = ContentValues(6).apply {
+            val cv = ContentValues(10).apply {
                 putNull("transcript")
                 putNull("transcript_segments")
                 putNull("language")
+                putNull("topic")
                 putNull("summary")
                 putNull("key_points")
+                putNull("owner_speaker")
+                put("owner_manual", 0)
+                put("edited_at", 0L)
                 putNull("ai_error")
             }
             wdb.update(TABLE, cv, "id = ?", arrayOf(id.toString()))
             wdb.delete(CHUNKS_TABLE, "recording_id = ?", arrayOf(id.toString()))
+            wdb.delete(SPEAKER_VOICES_TABLE, "recording_id = ?", arrayOf(id.toString()))
             deleteFtsRow(wdb, id)
             wdb.setTransactionSuccessful()
         } finally {
             wdb.endTransaction()
         }
+        cachedChunks = null
         patchRecordingInMemory(id) {
             it.copy(
                 transcript = null,
                 segments = emptyList(),
                 language = null,
+                topic = null,
                 summary = null,
                 keyPoints = emptyList(),
+                ownerSpeaker = null,
+                ownerManual = false,
+                editedAt = 0L,
                 aiError = null,
             )
         }
@@ -488,6 +560,7 @@ class RecordingStore(context: Context) {
         segments: List<TranscriptSegment>,
         language: String?,
     ) {
+        ensureLoaded()
         val wdb = db.writableDatabase
         wdb.beginTransaction()
         try {
@@ -509,15 +582,23 @@ class RecordingStore(context: Context) {
         }
     }
 
-    /** Saves LLM summary + bulleted key points. */
+    /** Saves LLM topic, summary, and bulleted key points. */
     @Synchronized
-    fun saveSummary(id: Long, summary: String, keyPoints: List<String>) {
+    fun saveSummary(
+        id: Long,
+        summary: String,
+        keyPoints: List<String>,
+        topic: String? = null,
+    ) {
+        ensureLoaded()
+        val cleanTopic = topic?.trim()?.takeIf { it.isNotEmpty() }
         val wdb = db.writableDatabase
         wdb.beginTransaction()
         try {
-            val cv = ContentValues(2).apply {
+            val cv = ContentValues(3).apply {
                 put("summary", summary)
                 put("key_points", encodeKeyPoints(keyPoints))
+                if (cleanTopic == null) putNull("topic") else put("topic", cleanTopic)
             }
             val updated = wdb.update(TABLE, cv, "id = ?", arrayOf(id.toString()))
             if (updated > 0) {
@@ -526,14 +607,265 @@ class RecordingStore(context: Context) {
                     wdb,
                     id,
                     transcript = rec?.transcript.orEmpty(),
-                    summary = (listOf(summary) + keyPoints).joinToString("\n"),
+                    summary = (listOfNotNull(cleanTopic, summary) + keyPoints).joinToString("\n"),
                 )
             }
             wdb.setTransactionSuccessful()
         } finally {
             wdb.endTransaction()
         }
-        patchRecordingInMemory(id) { it.copy(summary = summary, keyPoints = keyPoints) }
+        patchRecordingInMemory(id) { it.copy(topic = cleanTopic ?: it.topic, summary = summary, keyPoints = keyPoints) }
+    }
+
+    /** Saves per-speaker L2 voiceprints and optional matched owner speaker ("You") for [id]. */
+    @Synchronized
+    fun saveSpeakerVoices(
+        id: Long,
+        voices: Map<Int, FloatArray>,
+        ownerSpeaker: Int? = null,
+    ) {
+        ensureLoaded()
+        val wdb = db.writableDatabase
+        wdb.beginTransaction()
+        try {
+            wdb.delete(SPEAKER_VOICES_TABLE, "recording_id = ?", arrayOf(id.toString()))
+            for ((sp, vec) in voices) {
+                if (vec.isEmpty()) continue
+                val cv = ContentValues(3).apply {
+                    put("recording_id", id)
+                    put("speaker", sp)
+                    put("embedding", VectorCodec.encode(VectorCodec.l2Normalize(vec)))
+                }
+                wdb.insertWithOnConflict(SPEAKER_VOICES_TABLE, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            val rec = getById(id)
+            if (rec != null && !rec.ownerManual) {
+                val cv = ContentValues(1).apply {
+                    if (ownerSpeaker == null) putNull("owner_speaker") else put("owner_speaker", ownerSpeaker)
+                }
+                wdb.update(TABLE, cv, "id = ?", arrayOf(id.toString()))
+            }
+            wdb.setTransactionSuccessful()
+        } finally {
+            wdb.endTransaction()
+        }
+        patchRecordingInMemory(id) { rec ->
+            if (rec.ownerManual) rec else rec.copy(ownerSpeaker = ownerSpeaker)
+        }
+    }
+
+    /** Loads stored per-speaker L2 voiceprints for [id]. */
+    fun loadSpeakerVoices(id: Long): Map<Int, FloatArray> {
+        ensureLoaded()
+        val out = LinkedHashMap<Int, FloatArray>()
+        db.readableDatabase.rawQuery(
+            "SELECT speaker, embedding FROM $SPEAKER_VOICES_TABLE WHERE recording_id = ?",
+            arrayOf(id.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val sp = c.getInt(0)
+                val vec = VectorCodec.decode(c.getBlob(1))
+                if (vec != null && vec.isNotEmpty()) out[sp] = vec
+            }
+        }
+        return out
+    }
+
+    /** Marks [speaker] as the phone owner ("You") on [id] (or clears it when null). */
+    @Synchronized
+    fun setOwnerSpeaker(id: Long, speaker: Int?, manual: Boolean = true) {
+        ensureLoaded()
+        val wdb = db.writableDatabase
+        wdb.beginTransaction()
+        try {
+            val cv = ContentValues(2).apply {
+                if (speaker == null) putNull("owner_speaker") else put("owner_speaker", speaker)
+                put("owner_manual", if (manual) 1 else 0)
+            }
+            wdb.update(TABLE, cv, "id = ?", arrayOf(id.toString()))
+            if (speaker != null) {
+                wdb.delete(SPEAKER_NAMES_TABLE, "recording_id = ? AND speaker = ?", arrayOf(id.toString(), speaker.toString()))
+            }
+            wdb.setTransactionSuccessful()
+        } finally {
+            wdb.endTransaction()
+        }
+        patchRecordingInMemory(id) { it.copy(ownerSpeaker = speaker, ownerManual = manual) }
+        if (speaker != null) reloadSpeakerNames()
+    }
+
+    /** Runs [VoiceMatcher.pickOwner] against every non-manual recording with stored speaker voiceprints. */
+    @Synchronized
+    fun matchOwnerAcrossCalls(ownerProfile: FloatArray): Int {
+        ensureLoaded()
+        if (ownerProfile.isEmpty()) return 0
+        val byRec = HashMap<Long, MutableMap<Int, FloatArray>>()
+        db.readableDatabase.rawQuery(
+            "SELECT recording_id, speaker, embedding FROM $SPEAKER_VOICES_TABLE",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val recId = c.getLong(0)
+                val sp = c.getInt(1)
+                val vec = VectorCodec.decode(c.getBlob(2)) ?: continue
+                byRec.getOrPut(recId) { LinkedHashMap() }[sp] = vec
+            }
+        }
+        val updates = HashMap<Long, Int?>()
+        for (rec in _recordings.value) {
+            if (rec.ownerManual) continue
+            val voices = byRec[rec.id] ?: continue
+            val matched = VoiceMatcher.pickOwner(ownerProfile, voices)
+            if (matched != rec.ownerSpeaker) {
+                updates[rec.id] = matched
+            }
+        }
+        if (updates.isEmpty()) return 0
+        val wdb = db.writableDatabase
+        wdb.beginTransaction()
+        try {
+            val cv = ContentValues(1)
+            for ((recId, sp) in updates) {
+                cv.clear()
+                if (sp == null) cv.putNull("owner_speaker") else cv.put("owner_speaker", sp)
+                wdb.update(TABLE, cv, "id = ?", arrayOf(recId.toString()))
+            }
+            wdb.setTransactionSuccessful()
+        } finally {
+            wdb.endTransaction()
+        }
+        val patched = _recordings.value.map { rec ->
+            if (rec.id in updates) rec.copy(ownerSpeaker = updates[rec.id]) else rec
+        }
+        _recordings.value = patched
+        return updates.size
+    }
+
+    /** Clears all automatic (non-manual) owner labels when the user forgets their voiceprint. */
+    @Synchronized
+    fun clearAutoOwners() {
+        ensureLoaded()
+        val wdb = db.writableDatabase
+        val cv = ContentValues(1).apply { putNull("owner_speaker") }
+        wdb.update(TABLE, cv, "owner_manual = 0", null)
+        _recordings.value = _recordings.value.map { rec ->
+            if (rec.ownerManual) rec else rec.copy(ownerSpeaker = null)
+        }
+    }
+
+    /** Renames [speaker] on [id] (blank removes the custom name). */
+    @Synchronized
+    fun setSpeakerName(id: Long, speaker: Int, name: String) {
+        ensureLoaded()
+        val clean = name.trim()
+        val wdb = db.writableDatabase
+        if (clean.isEmpty()) {
+            wdb.delete(SPEAKER_NAMES_TABLE, "recording_id = ? AND speaker = ?", arrayOf(id.toString(), speaker.toString()))
+        } else {
+            val cv = ContentValues(3).apply {
+                put("recording_id", id)
+                put("speaker", speaker)
+                put("name", clean)
+            }
+            wdb.insertWithOnConflict(SPEAKER_NAMES_TABLE, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+        reloadSpeakerNames()
+    }
+
+    /** Updates edited transcript segments (edit text, split, reassign, or merge speakers) and marks [editedAt]. */
+    @Synchronized
+    fun updateSegments(
+        id: Long,
+        segments: List<TranscriptSegment>,
+        edited: Boolean = true,
+        mergedFromSpeaker: Int? = null,
+        mergedIntoSpeaker: Int? = null,
+    ) {
+        ensureLoaded()
+        val fullText = TranscriptEditOps.rebuildFullText(segments)
+        val editedAtMs = if (edited) System.currentTimeMillis() else (getById(id)?.editedAt ?: 0L)
+        val rec = getById(id)
+        val newOwner = if (mergedFromSpeaker != null && mergedIntoSpeaker != null && rec?.ownerSpeaker == mergedFromSpeaker) {
+            mergedIntoSpeaker
+        } else {
+            rec?.ownerSpeaker
+        }
+        val wdb = db.writableDatabase
+        wdb.beginTransaction()
+        try {
+            val cv = ContentValues(4).apply {
+                put("transcript", fullText)
+                put("transcript_segments", SegmentJson.encode(segments))
+                put("edited_at", editedAtMs)
+                if (newOwner == null) putNull("owner_speaker") else put("owner_speaker", newOwner)
+            }
+            wdb.update(TABLE, cv, "id = ?", arrayOf(id.toString()))
+            if (mergedFromSpeaker != null) {
+                wdb.delete(SPEAKER_NAMES_TABLE, "recording_id = ? AND speaker = ?", arrayOf(id.toString(), mergedFromSpeaker.toString()))
+            }
+            upsertFtsRow(
+                wdb,
+                id,
+                transcript = fullText,
+                summary = (listOfNotNull(rec?.topic, rec?.summary) + rec?.keyPoints.orEmpty()).joinToString("\n"),
+            )
+            wdb.setTransactionSuccessful()
+        } finally {
+            wdb.endTransaction()
+        }
+        patchRecordingInMemory(id) {
+            it.copy(transcript = fullText, segments = segments, editedAt = editedAtMs, ownerSpeaker = newOwner)
+        }
+        if (mergedFromSpeaker != null) reloadSpeakerNames()
+    }
+
+    /** Inserts or updates a Common Correction rule (`heard` -> `written`). */
+    @Synchronized
+    fun upsertCorrection(heard: String, written: String): CorrectionRule? {
+        ensureLoaded()
+        val cleanHeard = CommonCorrectionsEngine.normalize(heard)
+        val cleanWritten = CommonCorrectionsEngine.normalize(written)
+        if (cleanHeard.isEmpty() || cleanWritten.isEmpty()) return null
+        val key = CommonCorrectionsEngine.keyOf(cleanHeard)
+        val now = System.currentTimeMillis()
+        val cv = ContentValues(4).apply {
+            put("heard", cleanHeard)
+            put("heard_key", key)
+            put("written", cleanWritten)
+            put("created_at", now)
+        }
+        db.writableDatabase.insertWithOnConflict(CORRECTIONS_TABLE, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        reloadCorrections()
+        return _corrections.value.firstOrNull { it.heardKey == key }
+    }
+
+    @Synchronized
+    fun deleteCorrection(id: Long) {
+        ensureLoaded()
+        db.writableDatabase.delete(CORRECTIONS_TABLE, "id = ?", arrayOf(id.toString()))
+        reloadCorrections()
+    }
+
+    /** Applies [rules] retroactively across all already-transcribed recordings. Returns count changed. */
+    @Synchronized
+    fun applyCorrectionsToAllRecordings(rules: List<CorrectionRule>): Int {
+        ensureLoaded()
+        if (rules.isEmpty()) return 0
+        var changedCount = 0
+        for (rec in _recordings.value) {
+            if (rec.segments.isEmpty() && rec.transcript.isNullOrBlank()) continue
+            val updatedSegs = CommonCorrectionsEngine.applyToSegments(rec.segments, rules)
+            val updatedText = if (updatedSegs.isNotEmpty()) {
+                TranscriptEditOps.rebuildFullText(updatedSegs)
+            } else {
+                CommonCorrectionsEngine.apply(rec.transcript.orEmpty(), rules)
+            }
+            if (updatedSegs != rec.segments || updatedText != rec.transcript.orEmpty()) {
+                saveTranscript(rec.id, updatedText, updatedSegs, rec.language)
+                changedCount++
+            }
+        }
+        return changedCount
     }
 
     /** Replaces all retrieval chunks & optional embeddings for [recordingId]. */
@@ -564,6 +896,7 @@ class RecordingStore(context: Context) {
         } finally {
             wdb.endTransaction()
         }
+        cachedChunks = null
     }
 
     /** Marks AI processing finished for [id] and records the completion timestamp. */
@@ -580,8 +913,10 @@ class RecordingStore(context: Context) {
         }
     }
 
-    /** Loads all chunks across recordings (used by SmartSearchEngine). */
+    /** Loads all chunks across recordings with in-memory caching so Smart Search doesn't re-read SQLite BLOBs per keystroke. */
     fun loadAllChunks(): List<TranscriptChunk> {
+        ensureLoaded()
+        cachedChunks?.let { return it }
         val list = ArrayList<TranscriptChunk>()
         db.readableDatabase.rawQuery(
             "SELECT id, recording_id, chunk_index, start_ms, end_ms, text, embedding " +
@@ -600,6 +935,7 @@ class RecordingStore(context: Context) {
                 )
             }
         }
+        cachedChunks = list
         return list
     }
 
@@ -647,17 +983,24 @@ class RecordingStore(context: Context) {
 
     @Synchronized
     fun delete(id: Long) {
+        ensureLoaded()
         val wdb = db.writableDatabase
         wdb.beginTransaction()
         try {
             wdb.delete(CHUNKS_TABLE, "recording_id = ?", arrayOf(id.toString()))
+            wdb.delete(SPEAKER_NAMES_TABLE, "recording_id = ?", arrayOf(id.toString()))
+            wdb.delete(SPEAKER_VOICES_TABLE, "recording_id = ?", arrayOf(id.toString()))
             deleteFtsRow(wdb, id)
             wdb.delete(TABLE, "id = ?", arrayOf(id.toString()))
             wdb.setTransactionSuccessful()
         } finally {
             wdb.endTransaction()
         }
-        reload()
+        cachedChunks = null
+        _recordings.value = _recordings.value.filterNot { it.id == id }
+        if (id in _speakerNames.value) {
+            _speakerNames.value = _speakerNames.value - id
+        }
     }
 
     private fun patchRecordingInMemory(id: Long, transform: (Recording) -> Recording) {
@@ -701,7 +1044,7 @@ class RecordingStore(context: Context) {
         db.readableDatabase.rawQuery(
             "SELECT id, uri, file_name, mime_type, started_at, duration_ms, direction, number, name, " +
                 "size_bytes, last_modified, starred, transcript, transcript_segments, language, " +
-                "summary, key_points, ai_status, ai_error, ai_processed_at " +
+                "summary, key_points, ai_status, ai_error, ai_processed_at, topic, owner_speaker, owner_manual, edited_at " +
                 "FROM $TABLE ORDER BY started_at DESC",
             null,
         ).use { c ->
@@ -729,10 +1072,50 @@ class RecordingStore(context: Context) {
                     }.getOrDefault(AiStatus.NONE),
                     aiError = c.getString(18),
                     aiProcessedAt = c.getLong(19),
+                    topic = c.getString(20),
+                    ownerSpeaker = if (c.isNull(21)) null else c.getInt(21),
+                    ownerManual = c.getInt(22) != 0,
+                    editedAt = c.getLong(23),
                 )
             }
         }
         _recordings.value = list
+    }
+
+    private fun reloadSpeakerNames() {
+        val map = LinkedHashMap<Long, LinkedHashMap<Int, String>>()
+        db.readableDatabase.rawQuery(
+            "SELECT recording_id, speaker, name FROM $SPEAKER_NAMES_TABLE",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val recId = c.getLong(0)
+                val sp = c.getInt(1)
+                val name = c.getString(2)
+                if (!name.isNullOrBlank()) {
+                    map.getOrPut(recId) { LinkedHashMap() }[sp] = name
+                }
+            }
+        }
+        _speakerNames.value = map
+    }
+
+    private fun reloadCorrections() {
+        val list = ArrayList<CorrectionRule>()
+        db.readableDatabase.rawQuery(
+            "SELECT id, heard, written, created_at FROM $CORRECTIONS_TABLE ORDER BY created_at DESC",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                list += CorrectionRule(
+                    id = c.getLong(0),
+                    heard = c.getString(1),
+                    written = c.getString(2),
+                    createdAt = c.getLong(3),
+                )
+            }
+        }
+        _corrections.value = list
     }
 
     private fun encodeKeyPoints(points: List<String>): String {
@@ -759,15 +1142,16 @@ class RecordingStore(context: Context) {
         val direction: Direction,
     )
 
-    private class Db(context: Context) : SQLiteOpenHelper(context, "call_notes.db", null, 4) {
+    private class Db(context: Context, dbName: String) : SQLiteOpenHelper(context, dbName, null, 6) {
         override fun onConfigure(db: SQLiteDatabase) {
             super.onConfigure(db)
             db.setForeignKeyConstraintsEnabled(true)
+            runCatching { db.enableWriteAheadLogging() }
         }
 
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
-                "CREATE TABLE $TABLE (" +
+                "CREATE TABLE IF NOT EXISTS $TABLE (" +
                     "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
                     "uri TEXT NOT NULL UNIQUE, " +
                     "file_name TEXT NOT NULL, " +
@@ -787,10 +1171,15 @@ class RecordingStore(context: Context) {
                     "key_points TEXT, " +
                     "ai_status TEXT NOT NULL DEFAULT 'NONE', " +
                     "ai_error TEXT, " +
-                    "ai_processed_at INTEGER NOT NULL DEFAULT 0)"
+                    "ai_processed_at INTEGER NOT NULL DEFAULT 0, " +
+                    "topic TEXT, " +
+                    "owner_speaker INTEGER, " +
+                    "owner_manual INTEGER NOT NULL DEFAULT 0, " +
+                    "edited_at INTEGER NOT NULL DEFAULT 0)"
             )
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_recordings_started_at ON $TABLE(started_at DESC)")
             createAiTables(db)
+            createV5Tables(db)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -815,6 +1204,29 @@ class RecordingStore(context: Context) {
                 db.execSQL("ALTER TABLE $TABLE ADD COLUMN ai_processed_at INTEGER NOT NULL DEFAULT 0")
                 createAiTables(db)
             }
+            if (oldVersion < 6) {
+                ensureColumnExists(db, TABLE, "topic", "TEXT")
+                ensureColumnExists(db, TABLE, "owner_speaker", "INTEGER")
+                ensureColumnExists(db, TABLE, "owner_manual", "INTEGER NOT NULL DEFAULT 0")
+                ensureColumnExists(db, TABLE, "edited_at", "INTEGER NOT NULL DEFAULT 0")
+                createV5Tables(db)
+            }
+        }
+
+        private fun ensureColumnExists(db: SQLiteDatabase, table: String, column: String, sqlType: String) {
+            var exists = false
+            db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0 && c.getString(nameIdx).equals(column, ignoreCase = true)) {
+                        exists = true
+                        break
+                    }
+                }
+            }
+            if (!exists) {
+                db.execSQL("ALTER TABLE $table ADD COLUMN $column $sqlType")
+            }
         }
 
         private fun createAiTables(db: SQLiteDatabase) {
@@ -836,11 +1248,39 @@ class RecordingStore(context: Context) {
                 )
             }
         }
+
+        private fun createV5Tables(db: SQLiteDatabase) {
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS $SPEAKER_NAMES_TABLE (" +
+                    "recording_id INTEGER NOT NULL REFERENCES $TABLE(id) ON DELETE CASCADE, " +
+                    "speaker INTEGER NOT NULL, " +
+                    "name TEXT NOT NULL, " +
+                    "PRIMARY KEY(recording_id, speaker))"
+            )
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS $SPEAKER_VOICES_TABLE (" +
+                    "recording_id INTEGER NOT NULL REFERENCES $TABLE(id) ON DELETE CASCADE, " +
+                    "speaker INTEGER NOT NULL, " +
+                    "embedding BLOB NOT NULL, " +
+                    "PRIMARY KEY(recording_id, speaker))"
+            )
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS $CORRECTIONS_TABLE (" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                    "heard TEXT NOT NULL, " +
+                    "heard_key TEXT NOT NULL UNIQUE, " +
+                    "written TEXT NOT NULL, " +
+                    "created_at INTEGER NOT NULL DEFAULT 0)"
+            )
+        }
     }
 
     private companion object {
         const val TABLE = "recordings"
         const val CHUNKS_TABLE = "transcript_chunks"
         const val FTS_TABLE = "recordings_fts"
+        const val SPEAKER_NAMES_TABLE = "speaker_names"
+        const val SPEAKER_VOICES_TABLE = "speaker_voices"
+        const val CORRECTIONS_TABLE = "corrections"
     }
 }

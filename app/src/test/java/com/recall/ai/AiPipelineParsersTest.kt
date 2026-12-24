@@ -348,7 +348,19 @@ class AiPipelineParsersTest {
         assertTrue(bundle.userPrompt.contains("דובר 2:"))
         assertFalse(bundle.userPrompt.contains("Speaker 1"))
         assertFalse(bundle.userPrompt.contains("CallRecording_"))
-        assertEquals("סיכום: ", bundle.assistantPrefill)
+        assertEquals("נושא: ", bundle.assistantPrefill)
+
+        // Parse Hebrew topic + summary + key points
+        val withTopic = """
+            נושא: תיאום פגישת Zoom למחר
+            סיכום: דני אישר שהפגישה תתקיים מחר בשעה עשר בבוקר.
+            נקודות עיקריות:
+            - לשלוח קובץ PDF לפני הפגישה
+        """.trimIndent()
+        val parsedTopic = SummaryParser.parse(withTopic)
+        assertEquals("תיאום פגישת Zoom למחר", parsedTopic.topic)
+        assertEquals("דני אישר שהפגישה תתקיים מחר בשעה עשר בבוקר.", parsedTopic.summary)
+        assertEquals(listOf("לשלוח קובץ PDF לפני הפגישה"), parsedTopic.keyPoints)
 
         // Validator accepts pure Hebrew (even with English acronym) and rejects English or mixed-language bullets.
         assertTrue(

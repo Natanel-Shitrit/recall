@@ -237,6 +237,14 @@ class ModelManager(context: Context) {
     private val appContext = context.applicationContext
     private val dir = File(appContext.filesDir, "models").apply { mkdirs() }
 
+    /** Root app-private storage directory for both imported and downloaded AI models. */
+    val modelsDir: File get() = dir
+
+    /** Removes any other entries in [slot] besides [keep] (used after downloads or imports). */
+    fun clearSlotExcept(slot: ModelSlot, keep: File) {
+        clearOtherSlotEntries(slot, keep)
+    }
+
     /** Imports a single model file (`.gguf`, `.litertlm`, or Whisper `.bin`) into app storage. */
     fun importModelFile(slot: ModelSlot, sourceUri: Uri): ImportedModel {
         val displayName = queryDisplayName(sourceUri) ?: "${slot.prefix}_model.bin"

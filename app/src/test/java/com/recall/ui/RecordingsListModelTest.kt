@@ -140,4 +140,41 @@ class RecordingsListModelTest {
         val calls = starredEntries.filterIsInstance<RecordingsListEntry.CallItem>()
         assertEquals(listOf(1L, 3L), calls.map { it.item.recording.id })
     }
+
+    @Test
+    fun buildEntries_filtersTranscribedAndContactFilter() {
+        val now = 1_765_000_000_000L
+        val list = listOf(
+            rec(1, now - 1_000L, name = "Maya Cohen", number = "+972501112233").copy(
+                transcript = "שלום",
+                topic = "תיאום פגישה",
+            ),
+            rec(2, now - 2_000L, name = "Maya Cohen", number = "+972501112233"),
+            rec(3, now - 3_000L, name = "Dan Levi", number = "+972529998877").copy(transcript = "Hello"),
+        )
+        val (displayItems, stats) = RecordingsListBuilder.buildDisplayItems(list, timeFmt, utc, Locale.US)
+        assertEquals(2, stats.transcribedCount)
+        assertEquals("תיאום פגישה", displayItems[0].previewLine)
+
+        val transcribedOnly = RecordingsListBuilder.buildEntries(
+            displayItems = displayItems,
+            query = "",
+            directionFilter = DirectionFilter.TRANSCRIBED,
+            nowMs = now,
+            timeZone = utc,
+            locale = Locale.US,
+        ).filterIsInstance<RecordingsListEntry.CallItem>()
+        assertEquals(listOf(1L, 3L), transcribedOnly.map { it.item.recording.id })
+
+        val mayaOnly = RecordingsListBuilder.buildEntries(
+            displayItems = displayItems,
+            query = "",
+            directionFilter = DirectionFilter.ALL,
+            nowMs = now,
+            timeZone = utc,
+            locale = Locale.US,
+            contactFilter = ContactFilter("Maya Cohen", "050-111-2233"),
+        ).filterIsInstance<RecordingsListEntry.CallItem>()
+        assertEquals(listOf(1L, 2L), mayaOnly.map { it.item.recording.id })
+    }
 }

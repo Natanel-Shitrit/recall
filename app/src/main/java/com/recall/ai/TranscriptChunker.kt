@@ -8,6 +8,7 @@ data class TranscriptOutput(
     val language: String?,
     val fullText: String,
     val segments: List<TranscriptSegment>,
+    val speakerVoices: Map<Int, FloatArray> = emptyMap(),
 )
 
 /**
@@ -1168,7 +1169,6 @@ object SpeakerClusterConsolidator {
                 } else {
                     val absorbTarget = when {
                         bestMajor != null && bestMajor.second >= absorbMinSim -> bestMajor.first
-                        bestMajor != null -> bestMajor.first
                         else -> major.maxByOrNull { it.totalMs }!!
                     }
                     absorbTarget.memberIndices += m.memberIndices

@@ -3,9 +3,9 @@
 [![CI](https://github.com/Natanel-Shitrit/recall/actions/workflows/ci.yml/badge.svg)](https://github.com/Natanel-Shitrit/recall/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A privacy-first, **100% offline** Android companion app (`com.recall`) for **GrapheneOS's native Dialer call recorder**. Browse, play, inspect, transcribe, summarize, and semantically search your call recordings strictly on-device.
+A privacy-first, **offline-by-default** Android companion app (`com.recall`) for **GrapheneOS's native Dialer call recorder**. Browse, play, inspect, transcribe, summarize, edit, export, and semantically search your call recordings strictly on-device.
 
-Recall declares **no `INTERNET` permission**, no microphone permission, no accessibility service, and no Shizuku integration — nothing can leave your phone unless you explicitly share or export it.
+Recall declares **no microphone permission**, no accessibility service, and no Shizuku integration. `INTERNET` is used **only** when you explicitly tap Download to fetch SHA-256-verified open-source AI models — with 1-tap **Enable / Disable Network in App Info** buttons so you can revoke GrapheneOS's Network toggle immediately after downloading and run **100% offline**.
 
 ---
 
@@ -17,9 +17,16 @@ Recall declares **no `INTERNET` permission**, no microphone permission, no acces
 - **Automatic caller enrichment:**
   - Parses timestamps, phone numbers, contact hints, and direction indicators from GrapheneOS / AOSP Dialer filenames.
   - Optionally cross-references the system Call Log and Contacts to label each call with contact name, phone number, and incoming/outgoing direction.
-- **Built-in audio player & management:**
-  - Plays `content://` recording URIs directly (`.m4a`, `.ogg`, `.opus`, `.wav`, `.aac`, `.amr`, `.mp3`, etc.) with scrubber seeking, `±10s` skip controls, **`1x / 1.25x / 1.5x / 2x`** playback speed, and a live **`Orig` / `AI DSP`** toggle to A/B listen to the original call vs. the DSP-conditioned 16 kHz audio fed to on-device AI.
-  - Day-grouped timeline, quick filters (starred, incoming/outgoing, AI notes), Share, Save a copy, and Delete (delete underlying file or remove entry only).
+- **Built-in audio player & multi-screen UX:**
+  - Dedicated **Calls → Call Detail → Settings → Common Corrections** navigation with unmistakable transcribed (`AI Topic` + `Notes` pill) vs. untranscribed (`Not transcribed`) indicators, right-edge **Fast-Scroll Month Scrubber**, and per-contact filtering (**"Calls with …"** by tapping any caller avatar).
+  - Persistent bottom audio player in Call Detail (and floating mini-player in Calls) works **immediately even before transcribing** — non-blocking `prepareAsync()`, audio focus, headphone-unplug pause (`ACTION_AUDIO_BECOMING_NOISY`), `±10s` skip, and **`1x / 1.25x / 1.5x / 2x`** playback speed.
+  - Always-visible one-tap **Cancel** during both transcription and summarization.
+- **Guided Setup & Offline-by-Default Model Downloads:**
+  - Numbered Setup screen (`01`–`07`) with live **100% Offline · Network Off** badge, 1-tap **Enable / Disable Network in App Info**, independent Wi-Fi resumable **SHA-256-verified** downloads for Hebrew (`ivrit.ai` Turbo hybrid ONNX), English/EU (`Parakeet TDT 0.6B v3`), Speaker Separation (`Reverb v1 + TitaNet-Large`), Summaries (`Gemma 3 4B IT`), and Smart Search (`bge-m3`), plus local file/folder import fallback.
+- **Speaker Voiceprints, Inline Editing, Common Corrections & Export:**
+  - Tap your speaker label once and choose **“This is me”** to learn a local on-device voiceprint that labels you **“You”** across past and future calls, rename speakers, or merge duplicate clusters (**“Same person as…”**).
+  - Toggleable **`VoiceSplit`** mid-turn speaker takeover splitting for long turns.
+  - Long-press any turn to edit text, split at any word, reassign speaker, or copy; maintain a **Common Corrections** dictionary applied automatically to new (and optionally existing) calls; export clean **Markdown (`.md`)** or **Plain Text (`.txt`)**.
 - **Animated Recording Info sheet:**
   - Tap **Info** on any recording to open a Material 3 bottom sheet displaying format/codec badges, a 2×2 metric grid (Duration, File size, Bitrate, Sample rate & channels), file details, and one-tap **Copy details**.
 - **Material 3 & Adaptive Icon:**
@@ -38,7 +45,7 @@ Recall declares **no `INTERNET` permission**, no microphone permission, no acces
 
 Recall is built for GrapheneOS users who want minimal permissions and strict offline isolation:
 
-- **No network access:** `android.permission.INTERNET` is absent from `AndroidManifest.xml` (and explicitly stripped via `tools:node="remove"` during manifest merge).
+- **Offline-by-default network access:** `android.permission.INTERNET` + `ACCESS_NETWORK_STATE` are used strictly when you explicitly tap Download for SHA-256-verified open-source AI models from pinned URLs. Zero background traffic or telemetry; toggle GrapheneOS's Network permission OFF right after downloading via Recall's 1-tap **Disable Network in App Info** button (or import models locally while keeping Network permanently OFF).
 - **No recording or screen access:** No `RECORD_AUDIO`, no accessibility service, no foreground recording service, and no Shizuku.
 - **No cloud backup:** `android:allowBackup="false"`.
 - **Clean diagnostic log:** Technical sync and AI stage events only — never logs phone numbers, contact names, transcripts, or summaries.
@@ -46,9 +53,10 @@ Recall is built for GrapheneOS users who want minimal permissions and strict off
 | Permission | Used for | Required? |
 | --- | --- | --- |
 | SAF folder picker (`Recordings/CallRecordings`) | Read & play native GrapheneOS call recordings (no storage permission needed) | Recommended |
+| Network (`INTERNET` / `ACCESS_NETWORK_STATE`) | User-initiated SHA-256-verified AI model downloads only (safe to revoke in GrapheneOS App Info after downloading) | Optional |
 | Audio (`READ_MEDIA_AUDIO` / Storage Scopes) | Alternative MediaStore discovery of `Recordings/CallRecordings` | Optional |
 | Call log & Contacts (`READ_CALL_LOG`, `READ_CONTACTS`) | Match caller name, phone number, and incoming/outgoing direction | Optional |
-| Notifications (`POST_NOTIFICATIONS`) | Generic zero-PII progress notification while WorkManager runs on-device AI in the background | Optional |
+| Notifications (`POST_NOTIFICATIONS`) | Generic zero-PII progress notification while WorkManager runs on-device AI or downloads models | Optional |
 
 ---
 
@@ -92,31 +100,41 @@ app/src/main/java/com/recall/
     AiCapabilities.kt            SoC/RAM detection, thread tuning, and Tensor NPU AOT gating
     AiEngines.kt                 Single-Mutex LocalAiRuntime (sherpa-onnx, whisper.cpp, llama.cpp, LiteRT-LM)
     AiPowerConstraint.kt         Power-constraint diagnostics, queue persistence codec & batching
-    AudioWavDecoder.kt           Off-thread MediaCodec decoder + Kaiser-sinc resampler & telephony DRC/AGC
-    CallProcessingCoordinator.kt WorkManager queue, live granular progress, and Smart Search
+    AudioWavDecoder.kt           Off-thread MediaCodec decoder + Kaiser-sinc resampler & optional telephony DRC/AGC
+    CallProcessingCoordinator.kt WorkManager queue, live granular progress, voiceprint matching & Smart Search
     CallProcessingWorker.kt      Background CoroutineWorker with generic zero-PII foreground notification
+    ModelCatalog.kt              Pinned HTTPS URLs, exact byte sizes & SHA-256 hashes for downloadable models
+    ModelDownloadWorker.kt       User-initiated Wi-Fi resumable HTTP Range + SHA-256 model downloader
     ModelManager.kt              Local file/folder model importer and format/prefix detector
+    NetworkGuard.kt              Local OS offline/online status detector + 1-tap App Info Network shortcut
     SmartSearchEngine.kt         Hybrid lexical + cosine-vector search with timestamp jump extraction
-    SummaryParser.kt             Language-consistent prompt builder, script validator & EN/HE summary parser
+    SummaryParser.kt             Language-consistent prompt builder (TOPIC + Summary + Key Points) & EN/HE parser
     TranscriptChunker.kt         Silero VAD windowing, two-stage speaker consolidation, sentence & word seeking
+    TranscriptEditing.kt         Common Corrections engine, inline edit/split/reassign/merge ops & .md/.txt exporter
+    VoiceProfile.kt              Local "Me" voiceprint store, owner matcher & VoiceSplit mid-turn splitter
   data/
     CallRecordingsScanner.kt     SAF + MediaStore discovery for Recordings/CallRecordings
     DiagLog.kt                   Real-time streaming on-device diagnostic log (zero PII)
     FilenameParser.kt            GrapheneOS / AOSP Dialer filename parser (unit-tested)
     RecordingMetadata.kt         Off-thread MediaExtractor/MediaMetadataRetriever prober & formatter
-    RecordingStore.kt            SQLite index (`call_notes.db`) with segments, chunks, embeddings & FTS5
+    RecordingStore.kt            SQLite v5 WAL index (`call_notes.db`) with topics, voices, corrections & FTS5
     SettingsStore.kt             SharedPreferences + StateFlow settings store
   service/
     CallInfoResolver.kt          Optional Call Log + Contacts enrichment
   ui/
-    AiNotesSheet.kt              Speaker chat bubbles, tap-any-word seek, live 3-stage progress stepper
-    AiSettingsSection.kt         Local model import slots, language/speaker/accelerator controls
-    MainActivity.kt              Edge-to-edge Material 3 theme & screen routing
-    PlayerController.kt          MediaPlayer wrapper for content:// URIs with speed & seek
-    RecordingsListModel.kt       Timeline filtering, grouping, and search display state
-    RecordingsScreen.kt          Timeline list, Smart Search, live AI progress, player bar, Info sheet
-    SettingsScreen.kt            Folder config, AI settings, appearance, setup checklist, live log
-    Setup.kt                     GrapheneOS folder + Storage Scopes + optional Call Log checklist
+    AiSettingsSection.kt         Independent model downloads, local imports, language & VoiceSplit controls
+    CallDetailScreen.kt          Full-screen call notes, docked player, Cancel, speaker "Me"/edit/split & export
+    CallsScreen.kt               Editorial calls timeline, Smart Search, contact filter & unmistakable AI state
+    CorrectionsScreen.kt         Common Corrections dictionary manager
+    FastScroller.kt              Right-edge month scrubber (`MMM yyyy` pill)
+    MainActivity.kt              Edge-to-edge Material 3 theme & multi-screen routing
+    PlayerBar.kt                 Docked Call Detail player bar & floating Calls mini-player
+    PlayerController.kt          App-scoped async MediaPlayer with audio focus & headphone-unplug pause
+    RecordingDialogs.kt          Animated Info sheet, delete confirmation & SmartSearchHitCard
+    RecordingsListModel.kt       Timeline filtering (incl. Transcribed & ContactFilter) & day grouping
+    SettingsScreen.kt            Privacy & Network card, folder config, Your Voice, AI, Setup & live log
+    Setup.kt                     GrapheneOS folder + Storage Scopes + optional Call Log helpers
+    SetupScreen.kt               Guided numbered first-run Setup & independent model downloads
     Theme.kt                     Soft Material 3 sage tonal palette & Material You dynamic theme support
 ```
 

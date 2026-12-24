@@ -6,11 +6,14 @@ import android.os.Process
 import android.os.SystemClock
 import com.recall.ai.CallProcessingCoordinator
 import com.recall.ai.LocalAiRuntime
+import com.recall.ai.ModelDownloadCoordinator
 import com.recall.ai.ModelManager
+import com.recall.ai.VoiceProfileStore
 import com.recall.data.CallRecordingsScanner
 import com.recall.data.DiagLog
 import com.recall.data.RecordingStore
 import com.recall.data.SettingsStore
+import com.recall.ui.PlayerController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,6 +22,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
+import java.util.concurrent.atomic.AtomicBoolean
 
 class App : Application() {
     lateinit var settings: SettingsStore
@@ -27,14 +31,21 @@ class App : Application() {
         private set
     lateinit var modelManager: ModelManager
         private set
+    lateinit var voiceProfile: VoiceProfileStore
+        private set
+    lateinit var modelDownloader: ModelDownloadCoordinator
+        private set
     lateinit var aiRuntime: LocalAiRuntime
         private set
     lateinit var aiCoordinator: CallProcessingCoordinator
+        private set
+    lateinit var player: PlayerController
         private set
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _scanning = MutableStateFlow(false)
     val scanning: StateFlow<Boolean> = _scanning
+    private val syncInFlight = AtomicBoolean(false)
 
     @Volatile
     private var lastSyncFinishedAtMs: Long = 0L
@@ -43,11 +54,13 @@ class App : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        DiagLog.init(this)
         settings = SettingsStore(this)
         store = RecordingStore(this)
         modelManager = ModelManager(this)
+        voiceProfile = VoiceProfileStore(this)
+        modelDownloader = ModelDownloadCoordinator(this, settings, modelManager)
         aiRuntime = LocalAiRuntime(this)
+        player = PlayerController(this)
         aiCoordinator = CallProcessingCoordinator(
             context = this,
             store = store,
@@ -56,8 +69,13 @@ class App : Application() {
             transcriptionEngine = aiRuntime,
             summarizationEngine = aiRuntime,
             embeddingEngine = aiRuntime,
+            voiceProfile = voiceProfile,
             releaseCachedModels = { aiRuntime.releaseCachedModels() },
         )
+
+        // Keep startup I/O off the main thread.
+        scope.launch { DiagLog.init(this@App) }
+        store.initAsync(scope)
     }
 
     /**
@@ -69,16 +87,17 @@ class App : Application() {
      * duration wasn't provided by the content provider, committing in small batches.
      */
     fun syncRecordingsAsync(force: Boolean = true) {
-        if (_scanning.value) return
         val now = SystemClock.elapsedRealtime()
         if (!force && lastSyncFinishedAtMs > 0L && now - lastSyncFinishedAtMs < AUTO_SYNC_COOLDOWN_MS) {
             return
         }
+        if (!syncInFlight.compareAndSet(false, true)) return
 
         scope.launch {
             _scanning.value = true
             var newlyAddedIds: List<Long> = emptyList()
             try {
+                store.ensureLoaded()
                 val existing = store.existingByUriSnapshot()
                 val discovered = CallRecordingsScanner.scan(this@App, settings.flow.value, existing)
                 newlyAddedIds = store.syncDiscovered(discovered)
@@ -88,6 +107,7 @@ class App : Application() {
                 DiagLog.log("sync error: ${e.message}")
             } finally {
                 _scanning.value = false
+                syncInFlight.set(false)
             }
 
             launchMissingDurationProbe()

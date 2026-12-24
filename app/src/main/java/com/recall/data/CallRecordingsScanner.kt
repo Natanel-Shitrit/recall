@@ -163,6 +163,14 @@ object CallRecordingsScanner {
         return result
     }
 
+    /** Deletes a recording document via SAF (`DocumentsContract`) or MediaStore fallback. */
+    fun deleteRecordingFile(context: Context, uri: Uri): Boolean {
+        val resolver = context.contentResolver
+        val docDeleted = runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
+        if (docDeleted) return true
+        return runCatching { resolver.delete(uri, null, null) > 0 }.getOrDefault(false)
+    }
+
     /**
      * Probes audio duration for recordings that have `durationMs == 0` (typically newly discovered
      * SAF files), invoking [onBatch] periodically so UI duration pills fill in progressively.

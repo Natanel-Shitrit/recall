@@ -5,6 +5,7 @@ import com.recall.data.TranscriptSegment
 data class SummaryResult(
     val summary: String,
     val keyPoints: List<String>,
+    val topic: String = "",
 )
 
 enum class SummaryLanguage {
@@ -111,16 +112,17 @@ object SummaryPromptBuilder {
                         "אתה מסכם תמלול של שיחת טלפון אחת בצורה מדויקת, קצרה ועניינית בעברית בלבד.\n" +
                             "הסתמך אך ורק על עובדות שנאמרו במפורש בתמלול; אל תמציא ואל תשלים פרטים.\n" +
                             "כתוב את כל התשובה בעברית בלבד (ללא משפטים באנגלית), בפורמט הבא בדיוק:\n" +
+                            "נושא: <2 עד 5 מילים המתארות את נושא השיחה>\n" +
                             "סיכום: <משפט אחד או שניים המסכמים את השיחה>\n" +
                             "נקודות עיקריות:\n" +
                             "- <נקודה מרכזית, החלטה, תאריך, מחיר או משימה>",
                     userPrompt =
                         "תמלול השיחה:\n$context\n\n" +
                             "סכם את שיחת הטלפון הזו$titleClause בעברית בלבד. " +
-                            "כתוב \"סיכום:\" קצר ו-2 עד 5 \"נקודות עיקריות:\" תמציתיות בעברית (החלטות, תאריכים, סכומים או משימות להמשך).",
+                            "כתוב \"נושא:\" קצר (2 עד 5 מילים), \"סיכום:\" קצר ו-2 עד 5 \"נקודות עיקריות:\" תמציתיות בעברית (החלטות, תאריכים, סכומים או משימות להמשך).",
                     retryReminder =
-                        "\n\nחשוב מאוד: חובה לענות בעברית בלבד! אל תשתמש במילים באנגלית. התחל מיד ב\"סיכום:\" ואחר כך \"נקודות עיקריות:\".",
-                    assistantPrefill = "סיכום: ",
+                        "\n\nחשוב מאוד: חובה לענות בעברית בלבד! אל תשתמש במילים באנגלית. התחל מיד ב\"נושא:\" ואחר כך \"סיכום:\" ו\"נקודות עיקריות:\".",
+                    assistantPrefill = "נושא: ",
                 )
             }
             SummaryLanguage.ENGLISH -> {
@@ -131,10 +133,10 @@ object SummaryPromptBuilder {
                     userPrompt =
                         "Call transcript:\n$context\n\n" +
                             "Summarize this phone call$titleClause in English only. " +
-                            "Include a brief SUMMARY and 2 to 5 concise KEY_POINTS (decisions, dates, numbers, or follow-ups).",
+                            "Include a 2-to-5-word TOPIC, a brief SUMMARY, and 2 to 5 concise KEY_POINTS (decisions, dates, numbers, or follow-ups).",
                     retryReminder =
-                        "\n\nIMPORTANT: Respond strictly in English only. Start immediately with \"SUMMARY:\" followed by \"KEY_POINTS:\".",
-                    assistantPrefill = "SUMMARY: ",
+                        "\n\nIMPORTANT: Respond strictly in English only. Start immediately with \"TOPIC:\" followed by \"SUMMARY:\" and \"KEY_POINTS:\".",
+                    assistantPrefill = "TOPIC: ",
                 )
             }
             SummaryLanguage.OTHER -> {
@@ -268,6 +270,7 @@ object SummaryParser {
             "Always respond in the SAME language as the transcript. " +
             "Use ONLY facts explicitly stated in the provided transcript; never invent, assume, or borrow details from anywhere else. " +
             "Format your answer strictly as:\n" +
+            "TOPIC: <2 to 5 word subject line>\n" +
             "SUMMARY: <1-2 sentence overview>\n" +
             "KEY_POINTS:\n" +
             "- <key point, decision, date, price, or action item>"
@@ -292,6 +295,7 @@ object SummaryParser {
         if (cleaned.isEmpty()) return SummaryResult(summary = "", keyPoints = emptyList())
 
         val lines = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        var topic = ""
         val summaryLines = ArrayList<String>()
         val points = ArrayList<String>()
         var inPoints = false
@@ -304,6 +308,11 @@ object SummaryParser {
             val lowerHeading = headingNormalized.lowercase()
 
             when {
+                isTopicHeader(lowerHeading) -> {
+                    val rest = stripInlineBold(headingNormalized.substringAfter(':', "")).trim().trimEnd('.')
+                    if (rest.isNotEmpty() && topic.isEmpty()) topic = rest.take(80)
+                    inPoints = false
+                }
                 isSummaryHeader(lowerHeading) -> {
                     // Discard short conversational preamble lines (e.g., "להלן סיכום השיחה:" / "Here is a summary:")
                     // that appeared before the first explicit summary heading.
@@ -342,6 +351,7 @@ object SummaryParser {
         return SummaryResult(
             summary = summary.take(600),
             keyPoints = points.distinct().take(6),
+            topic = topic,
         )
     }
 
@@ -363,6 +373,18 @@ object SummaryParser {
         }
         return s.trim()
     }
+
+    private fun isTopicHeader(lower: String): Boolean =
+        lower == "topic" ||
+            lower.startsWith("topic:") ||
+            lower == "subject" ||
+            lower.startsWith("subject:") ||
+            lower == "נושא" ||
+            lower.startsWith("נושא:") ||
+            lower == "נושא השיחה" ||
+            lower.startsWith("נושא השיחה:") ||
+            lower == "כותרת" ||
+            lower.startsWith("כותרת:")
 
     private fun isSummaryHeader(lower: String): Boolean =
         lower == "summary" ||

@@ -174,7 +174,20 @@ object SmartSearchEngine {
             if (callerScore > bestFieldScore) {
                 bestFieldScore = callerScore
                 bestReason = MatchReason.CALLER
-                snippet = rec.summary ?: rec.number
+                snippet = rec.topic?.takeIf { it.isNotBlank() } ?: rec.summary ?: rec.number
+            }
+        }
+
+        val topicText = rec.topic?.trim().orEmpty()
+        if (topicText.isNotEmpty()) {
+            val topicScore = fieldScore(topicText.lowercase(), qLower, primaryTerms, extraTerms, weight = 3.1)
+            if (topicScore > 0.0) {
+                total += topicScore
+                if (topicScore > bestFieldScore) {
+                    bestFieldScore = topicScore
+                    bestReason = MatchReason.SUMMARY
+                    snippet = topicText
+                }
             }
         }
 
