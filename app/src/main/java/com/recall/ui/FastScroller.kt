@@ -8,10 +8,12 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -48,14 +50,15 @@ fun FastScroller(
     itemCount: Int,
     monthLabelForIndex: (Int) -> String?,
     modifier: Modifier = Modifier,
+    previewDragging: Boolean = false,
 ) {
     if (itemCount < 15) return
 
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    var dragging by remember { mutableStateOf(false) }
-    var dragFraction by remember { mutableFloatStateOf(0f) }
-    var recentlyScrolled by remember { mutableStateOf(false) }
+    var dragging by remember { mutableStateOf(previewDragging) }
+    var dragFraction by remember { mutableFloatStateOf(if (previewDragging) 0.35f else 0f) }
+    var recentlyScrolled by remember { mutableStateOf(previewDragging) }
 
     val scrollFraction by remember(listState, itemCount) {
         derivedStateOf {
@@ -79,8 +82,7 @@ fun FastScroller(
 
     BoxWithConstraints(
         modifier = modifier
-            .fillMaxHeight()
-            .width(34.dp)
+            .fillMaxSize()
             .padding(vertical = 12.dp),
         contentAlignment = Alignment.TopEnd,
     ) {
@@ -88,34 +90,39 @@ fun FastScroller(
         val trackHeightPx = (constraints.maxHeight - thumbHeightPx).coerceAtLeast(1f)
         val thumbOffsetY = (activeFraction * trackHeightPx).roundToInt()
 
-        // Month bubble shown while dragging
+        // Horizontal month pill shown to the left of the thumb while dragging
         AnimatedVisibility(
             visible = dragging && !monthLabel.isNullOrBlank(),
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .offset { IntOffset(x = with(density) { (-44).dp.roundToPx() }, y = thumbOffsetY) },
+                .padding(end = 36.dp)
+                .offset { IntOffset(x = 0, y = thumbOffsetY + with(density) { 6.dp.roundToPx() }) },
         ) {
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(999.dp),
                 color = MaterialTheme.colorScheme.primaryContainer,
                 tonalElevation = 4.dp,
                 shadowElevation = 4.dp,
+                modifier = Modifier.wrapContentWidth(),
             ) {
                 Text(
                     text = monthLabel.orEmpty(),
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
                 )
             }
         }
 
-        // Draggable hit rail + subtle thumb
+        // Draggable hit rail + subtle thumb on the right edge only
         Box(
             modifier = Modifier
+                .align(Alignment.TopEnd)
                 .fillMaxHeight()
                 .width(34.dp)
                 .pointerInput(itemCount, trackHeightPx) {

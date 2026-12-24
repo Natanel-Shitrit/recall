@@ -1,6 +1,7 @@
 package com.recall.ui
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -486,5 +487,34 @@ class RecallUiScreenshotTest {
         composeRule.onNodeWithText("Common corrections").assertIsDisplayed()
         composeRule.onNodeWithText("→ Google Cloud").assertIsDisplayed()
         saveScreenshot("07_corrections.png")
+    }
+
+    @Test
+    fun fastScrollerMonthPillRendersHorizontallyOnSingleLine() {
+        composeRule.setContent {
+            RecallTheme(useDynamicColor = false) {
+                val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+                androidx.compose.foundation.layout.Box(
+                    modifier = androidx.compose.ui.Modifier.fillMaxSize()
+                ) {
+                    FastScroller(
+                        listState = listState,
+                        itemCount = 40,
+                        monthLabelForIndex = { "Dec 2026" },
+                        previewDragging = true,
+                    )
+                }
+            }
+        }
+
+        val pillBounds = composeRule.onNodeWithText("Dec 2026")
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+            .boundsInRoot
+        assertTrue(
+            "Expected horizontal month pill (width=${pillBounds.width}, height=${pillBounds.height})",
+            pillBounds.width > pillBounds.height * 1.8f,
+        )
+        saveScreenshot("08_fast_scroller_pill.png")
     }
 }
