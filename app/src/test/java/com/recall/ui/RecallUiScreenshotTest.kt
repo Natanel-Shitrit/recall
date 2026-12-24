@@ -517,4 +517,39 @@ class RecallUiScreenshotTest {
         )
         saveScreenshot("08_fast_scroller_pill.png")
     }
+
+    @Test
+    fun splitTurnSheetRendersHebrewRtlWithColorCodedPreview() {
+        val words = listOf("היי", "דני", "מתי", "הטכנאי", "מגיע", "מחר", "בין", "עשר", "לשתיים", "עשרה")
+        var confirmedSplit: Triple<Int, Int, Int>? = null
+
+        composeRule.setContent {
+            RecallTheme(useDynamicColor = false) {
+                androidx.compose.material3.Surface(
+                    color = androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerLow,
+                ) {
+                    SplitTurnSheetContent(
+                        words = words,
+                        turnStartMs = 4_000L,
+                        turnEndMs = 14_000L,
+                        initialBeforeSpeaker = 0,
+                        initialAfterSpeaker = 1,
+                        availableSpeakers = listOf(0, 1, 2),
+                        labelFor = { sp -> if (sp == 0) "You" else if (sp == 1) "דני כהן" else "Speaker 3" },
+                        onPreviewAudioMs = {},
+                        onConfirmSplit = { idx, b, a -> confirmedSplit = Triple(idx, b, a) },
+                        onDismiss = {},
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithText("Result preview").assertIsDisplayed()
+        // Tap "מחר" (index 5) and confirm split
+        composeRule.onNodeWithText("מחר").performClick()
+        saveScreenshot("09_split_turn_sheet.png")
+        // Title is [0], confirm Button is [1]
+        composeRule.onAllNodes(androidx.compose.ui.test.hasText("Split turn"))[1].performClick()
+        assertTrue(confirmedSplit == Triple(5, 0, 1))
+    }
 }

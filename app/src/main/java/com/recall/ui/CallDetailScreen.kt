@@ -6,6 +6,7 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,14 +23,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,6 +47,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -51,6 +57,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -1025,69 +1032,41 @@ fun CallDetailScreenContent(
         )
     }
 
-    // Split Turn at Word dialog
+    // Split Turn at Word bottom sheet (spacious, RTL-aware, live 2-speaker preview + audio preview)
     val splitGroup = splitTurnTarget
     if (splitGroup != null) {
         val combinedText = splitGroup.segments.joinToString(" ") { it.text.trim() }.trim()
         val words = remember(combinedText) { TranscriptEditOps.wordsOf(combinedText) }
-        val beforeSpeaker = splitGroup.speaker ?: 0
-        val afterSpeaker = distinctSpeakers.firstOrNull { it != beforeSpeaker } ?: (beforeSpeaker + 1)
-        var selectedSplitWord by remember(splitGroup) { mutableIntStateOf((words.size / 2).coerceAtLeast(1)) }
+        val initialBefore = splitGroup.speaker ?: 0
+        val availableSpeakers = remember(distinctSpeakers, initialBefore) {
+            val nextNew = (distinctSpeakers.maxOrNull() ?: initialBefore) + 1
+            (distinctSpeakers + initialBefore + nextNew).distinct().sorted()
+        }
+        val initialAfter = distinctSpeakers.firstOrNull { it != initialBefore } ?: (initialBefore + 1)
 
-        AlertDialog(
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
             onDismissRequest = { splitTurnTarget = null },
-            title = { Text("Split turn at word") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Tap the first word spoken by ${labelFor(afterSpeaker)}:",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        for (i in 1 until words.size) {
-                            val selected = i == selectedSplitWord
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerHigh
-                                },
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { selectedSplitWord = i },
-                            ) {
-                                Text(
-                                    text = words[i],
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (selected) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onSplitTurnAtWord(splitGroup.segmentIndices, selectedSplitWord, beforeSpeaker, afterSpeaker)
-                        splitTurnTarget = null
-                    },
-                ) { Text("Split") }
-            },
-            dismissButton = {
-                TextButton(onClick = { splitTurnTarget = null }) { Text("Cancel") }
-            },
-        )
+            sheetState = sheetState,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ) {
+            SplitTurnSheetContent(
+                words = words,
+                turnStartMs = splitGroup.startMs,
+                turnEndMs = splitGroup.endMs,
+                initialBeforeSpeaker = initialBefore,
+                initialAfterSpeaker = initialAfter,
+                availableSpeakers = availableSpeakers,
+                labelFor = ::labelFor,
+                onPreviewAudioMs = { ms -> onSeekTo(ms.toInt()) },
+                onConfirmSplit = { splitWordIdx, beforeSpk, afterSpk ->
+                    onSplitTurnAtWord(splitGroup.segmentIndices, splitWordIdx, beforeSpk, afterSpk)
+                    splitTurnTarget = null
+                },
+                onDismiss = { splitTurnTarget = null },
+            )
+        }
     }
 
     // Reassign Speaker dialog
@@ -1118,6 +1097,304 @@ fun CallDetailScreenContent(
                 TextButton(onClick = { reassignTurnTarget = null }) { Text("Cancel") }
             },
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SplitTurnSheetContent(
+    words: List<String>,
+    turnStartMs: Long,
+    turnEndMs: Long,
+    initialBeforeSpeaker: Int,
+    initialAfterSpeaker: Int,
+    availableSpeakers: List<Int>,
+    labelFor: (Int) -> String,
+    onPreviewAudioMs: (Long) -> Unit,
+    onConfirmSplit: (splitWordIndex: Int, beforeSpeaker: Int, afterSpeaker: Int) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (words.size < 2) return
+    val isRtl = remember(words) { isRtlText(words.joinToString(" ")) }
+    var splitIndex by remember(words) { mutableIntStateOf((words.size / 2).coerceIn(1, words.lastIndex)) }
+    var beforeSpeaker by remember(initialBeforeSpeaker) { mutableIntStateOf(initialBeforeSpeaker) }
+    var afterSpeaker by remember(initialAfterSpeaker) { mutableIntStateOf(initialAfterSpeaker) }
+    var showBeforeMenu by remember { mutableStateOf(false) }
+    var showAfterMenu by remember { mutableStateOf(false) }
+
+    val splitTimeMs = remember(turnStartMs, turnEndMs, splitIndex, words.size) {
+        val dur = (turnEndMs - turnStartMs).coerceAtLeast(0L)
+        turnStartMs + (dur * splitIndex) / words.size
+    }
+    val part1Preview = remember(words, splitIndex) { words.subList(0, splitIndex).joinToString(" ") }
+    val part2Preview = remember(words, splitIndex) { words.subList(splitIndex, words.size).joinToString(" ") }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        // Header + Listen at split point
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Split turn", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    text = "Tap the word where ${labelFor(afterSpeaker)} starts speaking",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable { onPreviewAudioMs((splitTimeMs - 1_200L).coerceAtLeast(turnStartMs)) },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_play),
+                        contentDescription = "Listen at split",
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = RecordingsListBuilder.formatDurationFast(splitTimeMs),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+            }
+        }
+
+        // Scrollable, natural-reading-direction word picker showing BOTH halves color-coded
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 230.dp),
+        ) {
+            CompositionLocalProvider(
+                LocalLayoutDirection provides if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+            ) {
+                FlowRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    for (i in words.indices) {
+                        val isSecondHalf = i >= splitIndex
+                        val isSplitBoundary = i == splitIndex
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (isSplitBoundary) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(22.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(MaterialTheme.colorScheme.tertiary),
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = when {
+                                    isSplitBoundary -> MaterialTheme.colorScheme.tertiary
+                                    isSecondHalf -> MaterialTheme.colorScheme.tertiaryContainer
+                                    else -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                                },
+                                border = if (isSplitBoundary) {
+                                    BorderStroke(1.5.dp, MaterialTheme.colorScheme.tertiary)
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = i > 0) { splitIndex = i },
+                            ) {
+                                Text(
+                                    text = words[i],
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        textDirection = if (isRtl) TextDirection.Rtl else TextDirection.Ltr,
+                                    ),
+                                    fontWeight = if (isSplitBoundary) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = when {
+                                        isSplitBoundary -> MaterialTheme.colorScheme.onTertiary
+                                        isSecondHalf -> MaterialTheme.colorScheme.onTertiaryContainer
+                                        else -> MaterialTheme.colorScheme.onPrimaryContainer
+                                    },
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Live 2-bubble result preview with tappable speaker selectors + Swap button
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Result preview",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                TextButton(
+                    onClick = {
+                        val tmp = beforeSpeaker
+                        beforeSpeaker = afterSpeaker
+                        afterSpeaker = tmp
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                ) {
+                    Text("Swap speakers")
+                }
+            }
+
+            // Part 1 preview card
+            SplitPreviewBubble(
+                speakerLabel = labelFor(beforeSpeaker),
+                previewText = part1Preview,
+                isRtl = isRtl,
+                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                badgeBg = MaterialTheme.colorScheme.primary,
+                badgeFg = MaterialTheme.colorScheme.onPrimary,
+                availableSpeakers = availableSpeakers,
+                labelFor = labelFor,
+                menuExpanded = showBeforeMenu,
+                onMenuExpandedChange = { showBeforeMenu = it },
+                onSelectSpeaker = { beforeSpeaker = it },
+            )
+
+            // Part 2 preview card
+            SplitPreviewBubble(
+                speakerLabel = labelFor(afterSpeaker),
+                previewText = part2Preview,
+                isRtl = isRtl,
+                containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                badgeBg = MaterialTheme.colorScheme.tertiary,
+                badgeFg = MaterialTheme.colorScheme.onTertiary,
+                availableSpeakers = availableSpeakers,
+                labelFor = labelFor,
+                menuExpanded = showAfterMenu,
+                onMenuExpandedChange = { showAfterMenu = it },
+                onSelectSpeaker = { afterSpeaker = it },
+            )
+        }
+
+        // Bottom actions
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            OutlinedButton(
+                onClick = onDismiss,
+                modifier = Modifier.weight(1f).height(46.dp),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Text("Cancel")
+            }
+            Button(
+                onClick = { onConfirmSplit(splitIndex, beforeSpeaker, afterSpeaker) },
+                modifier = Modifier.weight(1.4f).height(46.dp),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Text("Split turn")
+            }
+        }
+    }
+}
+
+@Composable
+private fun SplitPreviewBubble(
+    speakerLabel: String,
+    previewText: String,
+    isRtl: Boolean,
+    containerColor: Color,
+    badgeBg: Color,
+    badgeFg: Color,
+    availableSpeakers: List<Int>,
+    labelFor: (Int) -> String,
+    menuExpanded: Boolean,
+    onMenuExpandedChange: (Boolean) -> Unit,
+    onSelectSpeaker: (Int) -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = containerColor,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = badgeBg,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { onMenuExpandedChange(true) },
+                ) {
+                    Text(
+                        text = "$speakerLabel ▾",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = badgeFg,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { onMenuExpandedChange(false) },
+                ) {
+                    for (spk in availableSpeakers) {
+                        DropdownMenuItem(
+                            text = { Text(labelFor(spk)) },
+                            onClick = {
+                                onMenuExpandedChange(false)
+                                onSelectSpeaker(spk)
+                            },
+                        )
+                    }
+                }
+            }
+            Text(
+                text = previewText,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    textDirection = if (isRtl) TextDirection.Rtl else TextDirection.Ltr,
+                ),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
