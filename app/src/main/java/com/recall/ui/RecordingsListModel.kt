@@ -1,6 +1,7 @@
 package com.recall.ui
 
 import androidx.compose.runtime.Immutable
+import com.recall.data.AiStatus
 import com.recall.data.Direction
 import com.recall.data.Recording
 import java.text.DateFormat
@@ -12,9 +13,27 @@ import java.util.TimeZone
 
 enum class DirectionFilter(val label: String) {
     ALL("All"),
+    TRANSCRIBED("Transcribed"),
     STARRED("Starred"),
     INCOMING("Incoming"),
     OUTGOING("Outgoing"),
+}
+
+@Immutable
+data class ContactFilter(
+    val displayName: String,
+    val number: String?,
+) {
+    fun matches(recording: Recording): Boolean {
+        if (!number.isNullOrBlank() && !recording.number.isNullOrBlank()) {
+            val a = number.filter { it.isDigit() }
+            val b = recording.number.filter { it.isDigit() }
+            if (a.length >= 6 && b.length >= 6 && (a.endsWith(b.takeLast(7)) || b.endsWith(a.takeLast(7)))) {
+                return true
+            }
+        }
+        return recording.title.equals(displayName, ignoreCase = true)
+    }
 }
 
 @Immutable
@@ -25,7 +44,11 @@ data class RecordingDisplayItem(
     val durationText: String,
     val initials: String?,
     val dayStartMs: Long,
+    val monthLabel: String,
+    val hasTranscript: Boolean,
+    val previewLine: String?,
     val searchTitleLower: String,
+    val searchTopicLower: String?,
     val searchNumber: String?,
 )
 
@@ -36,6 +59,7 @@ sealed interface RecordingsListEntry {
         val dayMs: Long,
         val label: String,
         val countLabel: String,
+        val monthLabel: String,
     ) : RecordingsListEntry
 
     @Immutable
@@ -49,13 +73,15 @@ sealed interface RecordingsListEntry {
 @Immutable
 data class RecordingsSummaryStats(
     val totalCount: Int = 0,
+    val transcribedCount: Int = 0,
     val starredCount: Int = 0,
     val incomingCount: Int = 0,
     val outgoingCount: Int = 0,
     val totalDurationMs: Long = 0L,
     val headerSubtitle: String? = null,
 ) {
-    val hasFilterChips: Boolean get() = starredCount > 0 || incomingCount > 0 || outgoingCount > 0
+    val hasFilterChips: Boolean
+        get() = transcribedCount > 0 || starredCount > 0 || incomingCount > 0 || outgoingCount > 0
 }
 
 /**
@@ -74,15 +100,19 @@ object RecordingsListBuilder {
         if (recordings.isEmpty()) return emptyList<RecordingDisplayItem>() to RecordingsSummaryStats()
 
         val cal = Calendar.getInstance(timeZone, locale)
+        val monthFmt = SimpleDateFormat("MMM yyyy", locale).apply { this.timeZone = timeZone }
         val reusableDate = Date(0L)
         val items = ArrayList<RecordingDisplayItem>(recordings.size)
 
+        var transcribed = 0
         var starred = 0
         var incoming = 0
         var outgoing = 0
         var totalDuration = 0L
 
         for (rec in recordings) {
+            val hasTranscript = !rec.transcript.isNullOrBlank() || rec.aiStatus == AiStatus.DONE
+            if (hasTranscript) transcribed++
             if (rec.starred) starred++
             when (rec.direction) {
                 Direction.INCOMING -> incoming++
@@ -93,11 +123,15 @@ object RecordingsListBuilder {
 
             reusableDate.time = rec.startedAt
             val timeStr = timeFormat.format(reusableDate)
+            val monthStr = monthFmt.format(reusableDate)
             val numberShown = rec.number?.takeIf { !rec.name.isNullOrBlank() }
             val subtitle = if (numberShown != null) "$timeStr  ·  $numberShown" else timeStr
             val title = rec.title
             val durationStr = if (rec.durationMs > 0L) formatDurationFast(rec.durationMs) else "—"
             val dayMs = startOfDayWith(cal, rec.startedAt)
+            val preview = rec.topic?.takeIf { it.isNotBlank() }
+                ?: rec.summary?.takeIf { it.isNotBlank() }?.lineSequence()?.firstOrNull()?.take(90)
+                ?: rec.transcript?.takeIf { it.isNotBlank() }?.lineSequence()?.firstOrNull()?.take(90)
 
             items += RecordingDisplayItem(
                 recording = rec,
@@ -106,18 +140,23 @@ object RecordingsListBuilder {
                 durationText = durationStr,
                 initials = extractInitialsFast(rec.name),
                 dayStartMs = dayMs,
+                monthLabel = monthStr,
+                hasTranscript = hasTranscript,
+                previewLine = preview,
                 searchTitleLower = title.lowercase(locale),
+                searchTopicLower = rec.topic?.lowercase(locale),
                 searchNumber = rec.number,
             )
         }
 
         val stats = RecordingsSummaryStats(
             totalCount = recordings.size,
+            transcribedCount = transcribed,
             starredCount = starred,
             incomingCount = incoming,
             outgoingCount = outgoing,
             totalDurationMs = totalDuration,
-            headerSubtitle = buildHeaderSubtitle(recordings.size, totalDuration),
+            headerSubtitle = buildHeaderSubtitle(recordings.size, totalDuration, transcribed),
         )
         return items to stats
     }
@@ -133,18 +172,21 @@ object RecordingsListBuilder {
         nowMs: Long = System.currentTimeMillis(),
         timeZone: TimeZone = TimeZone.getDefault(),
         locale: Locale = Locale.getDefault(),
+        contactFilter: ContactFilter? = null,
     ): List<RecordingsListEntry> {
         if (displayItems.isEmpty()) return emptyList()
 
         val q = query.trim().lowercase(locale)
         val hasQuery = q.isNotEmpty()
-        val filtered = if (!hasQuery && directionFilter == DirectionFilter.ALL) {
+        val filtered = if (!hasQuery && directionFilter == DirectionFilter.ALL && contactFilter == null) {
             displayItems
         } else {
             val out = ArrayList<RecordingDisplayItem>(displayItems.size)
             for (item in displayItems) {
+                if (contactFilter != null && !contactFilter.matches(item.recording)) continue
                 val filterMatch = when (directionFilter) {
                     DirectionFilter.ALL -> true
+                    DirectionFilter.TRANSCRIBED -> item.hasTranscript
                     DirectionFilter.STARRED -> item.recording.starred
                     DirectionFilter.INCOMING -> item.recording.direction == Direction.INCOMING
                     DirectionFilter.OUTGOING -> item.recording.direction == Direction.OUTGOING
@@ -152,6 +194,7 @@ object RecordingsListBuilder {
                 if (!filterMatch) continue
                 if (hasQuery) {
                     val match = item.searchTitleLower.contains(q) ||
+                        (item.searchTopicLower != null && item.searchTopicLower.contains(q)) ||
                         (item.searchNumber != null && item.searchNumber.contains(q, ignoreCase = true))
                     if (!match) continue
                 }
@@ -197,6 +240,7 @@ object RecordingsListBuilder {
                 dayMs = dayMs,
                 label = dayLabel,
                 countLabel = if (list.size == 1) "1 call" else "${list.size} calls",
+                monthLabel = list.first().monthLabel,
             )
             val lastIdx = list.lastIndex
             for (idx in 0..lastIdx) {
@@ -262,8 +306,8 @@ object RecordingsListBuilder {
         }
     }
 
-    fun buildHeaderSubtitle(count: Int, totalDurationMs: Long): String {
-        val countText = if (count == 1) "1 recording" else "$count recordings"
+    fun buildHeaderSubtitle(count: Int, totalDurationMs: Long, transcribedCount: Int = 0): String {
+        val countText = if (count == 1) "1 call" else "$count calls"
         val totalMinutes = (totalDurationMs / 60_000L).toInt()
         val durationText = when {
             totalDurationMs <= 0L -> null
@@ -271,7 +315,11 @@ object RecordingsListBuilder {
             totalMinutes < 60 -> "${totalMinutes}m"
             else -> "${totalMinutes / 60}h ${totalMinutes % 60}m"
         }
-        return if (durationText != null) "$countText · $durationText" else countText
+        val parts = ArrayList<String>(3)
+        parts += countText
+        if (transcribedCount > 0) parts += "$transcribedCount transcribed"
+        if (durationText != null) parts += durationText
+        return parts.joinToString(" · ")
     }
 
     private fun startOfDayWith(cal: Calendar, timeMs: Long): Long {

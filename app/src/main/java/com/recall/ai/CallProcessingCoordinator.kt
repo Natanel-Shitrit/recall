@@ -17,6 +17,7 @@ import com.recall.data.AiStatus
 import com.recall.data.DiagLog
 import com.recall.data.RecordingStore
 import com.recall.data.SettingsStore
+import com.recall.data.TranscriptSegment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -70,7 +71,17 @@ class CallProcessingCoordinator(
     private val transcriptionEngine: TranscriptionEngine,
     private val summarizationEngine: SummarizationEngine,
     private val embeddingEngine: EmbeddingEngine,
+    private val voiceProfile: VoiceProfileStore? = null,
     private val releaseCachedModels: suspend () -> Unit = {},
+    private val audioDecoder: (Context, android.net.Uri, File, Boolean) -> Unit = { ctx, uri, wav, cond ->
+        AudioWavDecoder.decodeTo16kMonoWav(
+            context = ctx,
+            sourceUri = uri,
+            outputWav = wav,
+            applyConditioning = cond,
+        )
+    },
+    observeWorkManager: Boolean = true,
 ) {
     private val appContext = context.applicationContext
     private val workManager: WorkManager by lazy { WorkManager.getInstance(appContext) }
@@ -100,12 +111,14 @@ class CallProcessingCoordinator(
 
     init {
         loadPersistedQueue()
-        startObservingWorkAndPower()
-        startObservingPowerPolicy()
+        if (observeWorkManager) {
+            startObservingWorkAndPower()
+            startObservingPowerPolicy()
+        }
     }
 
     /** Enqueues a single recording for on-device transcription / summarization / indexing. */
-    fun enqueueRecording(recordingId: Long, force: Boolean = false) {
+    fun enqueueRecording(recordingId: Long, force: Boolean = false, skipConditioning: Boolean = true) {
         val cfg = settings.flow.value
         if (!cfg.hasSttModel && !cfg.hasLlmModel && !cfg.hasEmbedModel) return
         if (_state.value.activeRecordingId == recordingId) return
@@ -113,14 +126,22 @@ class CallProcessingCoordinator(
             val existing = pendingJobs[recordingId]
             existing != null &&
                 existing.mode == CallProcessingWorker.MODE_PROCESS_SINGLE &&
+                existing.skipConditioning == skipConditioning &&
                 (existing.force || !force)
         }
         if (alreadyCovered) return
 
         store.setAiStatus(recordingId, AiStatus.QUEUED)
-        recordPendingJobs(listOf(recordingId), CallProcessingWorker.MODE_PROCESS_SINGLE, force)
+        recordPendingJobs(listOf(recordingId), CallProcessingWorker.MODE_PROCESS_SINGLE, force, skipConditioning)
         submitBatches(
-            batches = listOf(QueuedAiJobBatch(CallProcessingWorker.MODE_PROCESS_SINGLE, force, listOf(recordingId))),
+            batches = listOf(
+                QueuedAiJobBatch(
+                    mode = CallProcessingWorker.MODE_PROCESS_SINGLE,
+                    force = force,
+                    recordingIds = listOf(recordingId),
+                    skipConditioning = skipConditioning,
+                )
+            ),
             constraints = currentPowerConstraints(cfg.processOnlyWhileCharging),
             policy = ExistingWorkPolicy.APPEND_OR_REPLACE,
         )
@@ -144,9 +165,11 @@ class CallProcessingCoordinator(
         if (filtered.isEmpty()) return 0
 
         store.setAiStatusBatch(filtered, AiStatus.QUEUED)
-        recordPendingJobs(filtered, CallProcessingWorker.MODE_PROCESS_SINGLE, force)
+        recordPendingJobs(filtered, CallProcessingWorker.MODE_PROCESS_SINGLE, force, skipConditioning = true)
         val batches = AiPowerConstraint.batchJobsForImmediateRun(
-            jobs = filtered.map { QueuedAiJob(it, CallProcessingWorker.MODE_PROCESS_SINGLE, force) },
+            jobs = filtered.map {
+                QueuedAiJob(it, CallProcessingWorker.MODE_PROCESS_SINGLE, force, skipConditioning = true)
+            },
         )
         submitBatches(
             batches = batches,
@@ -230,7 +253,7 @@ class CallProcessingCoordinator(
         val existingIds = store.recordings.value.mapTo(HashSet()) { it.id }
         val queuedFromStore = store.recordings.value
             .filter { it.aiStatus == AiStatus.QUEUED }
-            .map { QueuedAiJob(it.id, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false) }
+            .map { QueuedAiJob(it.id, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false, skipConditioning = true) }
 
         val combinedJobs = synchronized(queueLock) {
             val all = ArrayList<QueuedAiJob>(pendingJobs.size + queuedFromStore.size + 1)
@@ -247,7 +270,7 @@ class CallProcessingCoordinator(
                 priorityRecordingId in existingIds &&
                 all.none { it.recordingId == priorityRecordingId }
             ) {
-                all.add(QueuedAiJob(priorityRecordingId, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false))
+                all.add(QueuedAiJob(priorityRecordingId, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false, skipConditioning = true))
             }
             all
         }
@@ -270,7 +293,7 @@ class CallProcessingCoordinator(
             pendingJobs.clear()
             for (batch in batches) {
                 for (id in batch.recordingIds) {
-                    pendingJobs[id] = QueuedAiJob(id, batch.mode, batch.force)
+                    pendingJobs[id] = QueuedAiJob(id, batch.mode, batch.force, batch.skipConditioning)
                 }
             }
             persistPendingJobsLocked()
@@ -309,7 +332,7 @@ class CallProcessingCoordinator(
 
         val curActive = _state.value.activeRecordingId
         if (remainingJobs.isEmpty() && curActive == null) {
-            workManager.cancelUniqueWork(CallProcessingWorker.UNIQUE_WORK_NAME)
+            runCatching { workManager.cancelUniqueWork(CallProcessingWorker.UNIQUE_WORK_NAME) }
             lastWaitingHadPowerConstraints = false
             _state.update { cur ->
                 if (cur.activeRecordingId != null) {
@@ -358,13 +381,86 @@ class CallProcessingCoordinator(
             lastBypassPriorityId = null
             lastWaitingHadPowerConstraints = false
         }
-        workManager.cancelUniqueWork(CallProcessingWorker.UNIQUE_WORK_NAME)
+        runCatching { workManager.cancelUniqueWork(CallProcessingWorker.UNIQUE_WORK_NAME) }
         store.resetStatusesToFallback(IN_PROGRESS_STATUSES)
         _state.value = ProcessingState()
     }
 
+    /** Enqueues LLM re-summarization for an already-transcribed recording (e.g. after manual edits). */
+    fun enqueueResummarize(recordingId: Long) {
+        val cfg = settings.flow.value
+        if (!cfg.hasLlmModel) return
+        if (_state.value.activeRecordingId == recordingId) return
+        store.setAiStatus(recordingId, AiStatus.QUEUED)
+        recordPendingJobs(listOf(recordingId), CallProcessingWorker.MODE_RESUMMARIZE, force = true, skipConditioning = true)
+        submitBatches(
+            batches = listOf(
+                QueuedAiJobBatch(
+                    mode = CallProcessingWorker.MODE_RESUMMARIZE,
+                    force = true,
+                    recordingIds = listOf(recordingId),
+                    skipConditioning = true,
+                )
+            ),
+            constraints = currentPowerConstraints(cfg.processOnlyWhileCharging),
+            policy = ExistingWorkPolicy.APPEND_OR_REPLACE,
+        )
+    }
+
+    /**
+     * Marks [speaker] on [recordingId] as the phone owner ("Me"), learns their stored TitaNet
+     * voiceprint if available, and auto-tags matching speakers on other calls.
+     */
+    suspend fun markSpeakerAsMe(recordingId: Long, speaker: Int): Int = withContext(Dispatchers.IO) {
+        store.setOwnerSpeaker(recordingId, speaker, manual = true)
+        val voices = store.loadSpeakerVoices(recordingId)
+        val vec = voices[speaker]
+        var updatedOthers = 0
+        if (vec != null && voiceProfile != null) {
+            val updatedProfile = voiceProfile.addSample(vec)
+            updatedOthers = store.matchOwnerAcrossCalls(updatedProfile)
+            DiagLog.log("voice: learned owner sample (count=${voiceProfile.sampleCount.value}, matchedCalls=$updatedOthers)")
+        }
+        updatedOthers
+    }
+
+    /** Clears the owner ("Me") marker on a single recording without erasing the learned profile. */
+    suspend fun unmarkSpeakerAsMe(recordingId: Long) = withContext(Dispatchers.IO) {
+        store.setOwnerSpeaker(recordingId, speaker = null, manual = true)
+    }
+
+    /** Erases the local "Me" voiceprint and clears automatic (non-manual) owner tags across calls. */
+    suspend fun forgetMyVoice() = withContext(Dispatchers.IO) {
+        voiceProfile?.clear()
+        store.clearAutoOwners()
+        DiagLog.log("voice: cleared owner voiceprint")
+    }
+
+    /** Saves user-edited transcript segments and refreshes search chunks synchronously. */
+    suspend fun saveEditedSegments(
+        recordingId: Long,
+        segments: List<TranscriptSegment>,
+        mergedFromSpeaker: Int? = null,
+        mergedIntoSpeaker: Int? = null,
+    ) = withContext(Dispatchers.IO) {
+        val fullText = TranscriptEditOps.rebuildFullText(segments)
+        store.updateSegments(
+            id = recordingId,
+            segments = segments,
+            edited = true,
+            mergedFromSpeaker = mergedFromSpeaker,
+            mergedIntoSpeaker = mergedIntoSpeaker,
+        )
+        val chunks = TranscriptChunker.chunk(recordingId, segments, fallbackTranscript = fullText)
+        store.replaceChunks(recordingId, chunks)
+    }
+
     /** Runs the full local pipeline for one recording (invoked sequentially from [CallProcessingWorker]). */
-    suspend fun processRecordingNow(recordingId: Long, force: Boolean = false) = withContext(Dispatchers.IO) {
+    suspend fun processRecordingNow(
+        recordingId: Long,
+        force: Boolean = false,
+        skipConditioning: Boolean = true,
+    ) = withContext(Dispatchers.IO) {
         val gen = runGeneration.get()
         val rec = store.getById(recordingId) ?: run {
             removePendingJob(recordingId)
@@ -382,6 +478,7 @@ class CallProcessingCoordinator(
             }
             var transcript = if (force) "" else rec.transcript.orEmpty()
             var segments = if (force) emptyList() else rec.segments
+            var detectedLanguage: String? = if (force) null else rec.language
 
             // Stage 1: Audio decode + optional Diarization + Speech-to-Text (0% -> 72%)
             val hasLlm = cfg.llmModelPath?.takeIf { File(it).exists() } != null
@@ -400,8 +497,8 @@ class CallProcessingCoordinator(
                 updateActive(recordingId, AiStatus.TRANSCRIBING, gen = gen, detail = "Decoding audio…", progress = 0.03f)
                 val tempWav = File(appContext.cacheDir, "ai_wav_$recordingId.wav")
                 try {
-                    DiagLog.log("ai: decode start (id=$recordingId)")
-                    AudioWavDecoder.decodeTo16kMonoWav(appContext, rec.contentUri, tempWav)
+                    DiagLog.log("ai: decode start (id=$recordingId, conditioning=${!skipConditioning})")
+                    audioDecoder(appContext, rec.contentUri, tempWav, !skipConditioning)
                     currentCoroutineContext().ensureActive()
                     if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
 
@@ -412,6 +509,7 @@ class CallProcessingCoordinator(
                         threadOverride = cfg.sttThreads,
                         diarization = diarizationDescriptor,
                         diarizationSpeakers = cfg.diarizationSpeakers,
+                        enableVoiceSplit = cfg.enableVoiceSplit,
                         onProgress = { detail, stageFraction ->
                             if (!isCancelledRun(gen)) {
                                 val overall = stageFraction?.let { (0.04f + it.coerceIn(0f, 1f) * (sttWeight - 0.04f)) }
@@ -422,10 +520,32 @@ class CallProcessingCoordinator(
                     currentCoroutineContext().ensureActive()
                     if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
 
-                    transcript = out.fullText
-                    segments = out.segments
+                    val rules = store.corrections.value
+                    val correctedSegments = if (rules.isNotEmpty() && out.segments.isNotEmpty()) {
+                        CommonCorrectionsEngine.applyToSegments(out.segments, rules)
+                    } else {
+                        out.segments
+                    }
+                    transcript = if (correctedSegments.isNotEmpty()) {
+                        TranscriptEditOps.rebuildFullText(correctedSegments)
+                    } else if (rules.isNotEmpty()) {
+                        CommonCorrectionsEngine.apply(out.fullText, rules)
+                    } else {
+                        out.fullText
+                    }
+                    segments = correctedSegments
+                    detectedLanguage = out.language
                     store.saveTranscript(recordingId, transcript, segments, out.language)
-                    DiagLog.log("ai: stt done (id=$recordingId, segments=${segments.size})")
+                    if (out.speakerVoices.isNotEmpty()) {
+                        val ownerVec = voiceProfile?.load()
+                        val matchedOwner = if (ownerVec != null) {
+                            VoiceMatcher.pickOwner(ownerVec, out.speakerVoices)
+                        } else {
+                            null
+                        }
+                        store.saveSpeakerVoices(recordingId, out.speakerVoices, ownerSpeaker = matchedOwner)
+                    }
+                    DiagLog.log("ai: stt done (id=$recordingId, segments=${segments.size}, voices=${out.speakerVoices.size})")
                 } finally {
                     tempWav.delete()
                 }
@@ -449,27 +569,22 @@ class CallProcessingCoordinator(
                     detail = "Summarizing call & key points…",
                     progress = (sttWeight + 0.05f).coerceAtMost(0.88f),
                 )
-                val summaryInput = if (segments.any { it.speaker != null }) {
-                    segments.joinToString("\n") { seg ->
-                        val prefix = seg.speaker?.let { "Speaker ${it + 1}: " }.orEmpty()
-                        "$prefix${seg.text}"
-                    }
-                } else {
-                    transcript
-                }
                 val summary = summarizationEngine.summarize(
-                    transcript = summaryInput,
+                    transcript = transcript,
                     callTitle = rec.title,
                     modelPath = llmPath,
                     backendPreference = cfg.llmBackend,
+                    segments = segments,
+                    detectedLanguage = detectedLanguage,
+                    summaryLanguageSetting = cfg.summaryLanguage,
                 )
                 currentCoroutineContext().ensureActive()
                 if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
 
-                if (summary.summary.isNotBlank() || summary.keyPoints.isNotEmpty()) {
-                    store.saveSummary(recordingId, summary.summary, summary.keyPoints)
+                if (summary.summary.isNotBlank() || summary.keyPoints.isNotEmpty() || summary.topic.isNotBlank()) {
+                    store.saveSummary(recordingId, summary.summary, summary.keyPoints, topic = summary.topic)
                 }
-                DiagLog.log("ai: summarize done (id=$recordingId, points=${summary.keyPoints.size})")
+                DiagLog.log("ai: summarize done (id=$recordingId, points=${summary.keyPoints.size}, topic=${summary.topic.isNotBlank()})")
             }
 
             currentCoroutineContext().ensureActive()
@@ -519,6 +634,65 @@ class CallProcessingCoordinator(
             if (!isCancelledRun(gen) && store.getById(recordingId) != null) {
                 val msg = t.message?.take(240) ?: t.javaClass.simpleName
                 DiagLog.log("ai: error (id=$recordingId, type=${t.javaClass.simpleName})")
+                store.setAiStatus(recordingId, AiStatus.ERROR, msg)
+                _state.update { it.copy(lastError = msg) }
+            }
+        } finally {
+            if (shouldRemovePending) {
+                removePendingJob(recordingId)
+            }
+        }
+    }
+
+    /** Re-summarizes an already-transcribed call (e.g. after inline transcript edits) without re-running STT. */
+    suspend fun resummarizeRecordingNow(recordingId: Long) = withContext(Dispatchers.IO) {
+        val gen = runGeneration.get()
+        val rec = store.getById(recordingId) ?: run {
+            removePendingJob(recordingId)
+            return@withContext
+        }
+        val transcript = rec.transcript?.takeIf { it.isNotBlank() } ?: run {
+            removePendingJob(recordingId)
+            return@withContext
+        }
+        val cfg = settings.flow.value
+        val llmPath = cfg.llmModelPath?.takeIf { File(it).exists() } ?: run {
+            removePendingJob(recordingId)
+            return@withContext
+        }
+        var shouldRemovePending = true
+        try {
+            currentCoroutineContext().ensureActive()
+            if (isCancelledRun(gen)) return@withContext
+            updateActive(recordingId, AiStatus.SUMMARIZING, gen = gen, detail = "Updating summary & topic…", progress = 0.35f)
+            val summary = summarizationEngine.summarize(
+                transcript = transcript,
+                callTitle = rec.title,
+                modelPath = llmPath,
+                backendPreference = cfg.llmBackend,
+                segments = rec.segments,
+                detectedLanguage = rec.language,
+                summaryLanguageSetting = cfg.summaryLanguage,
+            )
+            currentCoroutineContext().ensureActive()
+            if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
+            if (summary.summary.isNotBlank() || summary.keyPoints.isNotEmpty() || summary.topic.isNotBlank()) {
+                store.saveSummary(recordingId, summary.summary, summary.keyPoints, topic = summary.topic)
+            }
+            store.markAiDone(recordingId)
+            DiagLog.log("ai: resummarize done (id=$recordingId, points=${summary.keyPoints.size})")
+        } catch (e: CancellationException) {
+            if (!isCancelledRun(gen)) {
+                shouldRemovePending = false
+                if (store.getById(recordingId) != null) {
+                    store.setAiStatus(recordingId, AiStatus.DONE)
+                }
+            }
+            throw e
+        } catch (t: Throwable) {
+            if (!isCancelledRun(gen) && store.getById(recordingId) != null) {
+                val msg = t.message?.take(240) ?: t.javaClass.simpleName
+                DiagLog.log("ai: resummarize error (id=$recordingId, type=${t.javaClass.simpleName})")
                 store.setAiStatus(recordingId, AiStatus.ERROR, msg)
                 _state.update { it.copy(lastError = msg) }
             }
@@ -603,6 +777,18 @@ class CallProcessingCoordinator(
                 pendingCount = if (wasStopped) maxOf(cur.pendingCount, remaining) else remaining,
             )
         }
+    }
+
+    internal suspend fun markInterruptedBatchFailed(recordingIds: List<Long>) = withContext(Dispatchers.IO) {
+        val msg = "Processing was interrupted repeatedly (out of memory or native error). Tap Re-process to try again."
+        for (id in recordingIds) {
+            removePendingJob(id)
+            if (store.getById(id) != null) {
+                store.setAiStatus(id, AiStatus.ERROR, msg)
+            }
+        }
+        onWorkerFinished(wasStopped = false)
+        _state.update { it.copy(lastError = msg) }
     }
 
     /** Hybrid on-device Smart Search (lexical + optional semantic vector + optional LLM keyword expansion). */
@@ -723,7 +909,12 @@ class CallProcessingCoordinator(
         }
     }
 
-    private fun recordPendingJobs(ids: List<Long>, mode: String, force: Boolean) {
+    private fun recordPendingJobs(
+        ids: List<Long>,
+        mode: String,
+        force: Boolean,
+        skipConditioning: Boolean = true,
+    ) {
         synchronized(queueLock) {
             for (id in ids) {
                 val existing = pendingJobs[id]
@@ -739,6 +930,7 @@ class CallProcessingCoordinator(
                     recordingId = id,
                     mode = mergedMode,
                     force = (existing?.force == true) || force,
+                    skipConditioning = skipConditioning,
                 )
             }
             persistPendingJobsLocked()
@@ -804,6 +996,7 @@ class CallProcessingCoordinator(
                 ids = batch.recordingIds,
                 mode = batch.mode,
                 force = batch.force,
+                skipConditioning = batch.skipConditioning,
                 constraints = constraints,
             )
         }
@@ -822,6 +1015,7 @@ class CallProcessingCoordinator(
         ids: List<Long>,
         mode: String,
         force: Boolean,
+        skipConditioning: Boolean,
         constraints: Constraints,
     ): OneTimeWorkRequest = OneTimeWorkRequestBuilder<CallProcessingWorker>()
         .setConstraints(constraints)
@@ -830,6 +1024,7 @@ class CallProcessingCoordinator(
                 CallProcessingWorker.KEY_MODE to mode,
                 CallProcessingWorker.KEY_RECORDING_IDS to ids.toLongArray(),
                 CallProcessingWorker.KEY_FORCE to force,
+                CallProcessingWorker.KEY_SKIP_CONDITIONING to skipConditioning,
             )
         )
         .build()

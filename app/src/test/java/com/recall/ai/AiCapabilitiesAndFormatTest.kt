@@ -93,12 +93,16 @@ class AiCapabilitiesAndFormatTest {
         val whisperOnnx = ModelFormatDetector.detectSttModel(
             rootPath = "/data/models/stt_whisper",
             filesInDirectory = listOf(
-                "base.en-encoder.int8.onnx",
-                "base.en-decoder.int8.onnx",
-                "base.en-tokens.txt",
+                "encoder.int8.onnx",
+                "encoder.onnx",
+                "decoder.int8.onnx",
+                "decoder.fp16.onnx",
+                "tokens.txt",
             ),
         )
         assertTrue(whisperOnnx is SttModelDescriptor.SherpaWhisper)
+        assertTrue((whisperOnnx as SttModelDescriptor.SherpaWhisper).encoderPath.endsWith("encoder.int8.onnx"))
+        assertTrue(whisperOnnx.decoderPath.endsWith("decoder.fp16.onnx"))
 
         val whisperBin = ModelFormatDetector.detectSttModel("/data/models/stt_ggml-base.en-q5_1.bin")
         assertTrue(whisperBin is SttModelDescriptor.WhisperGgml)
@@ -108,18 +112,19 @@ class AiCapabilitiesAndFormatTest {
     }
 
     @Test
-    fun detectsDiarizationFolderAndRejectsSttFolder() {
+    fun detectsDiarizationFolderPrefersFp32AndRejectsSttFolder() {
         val diar = ModelFormatDetector.detectDiarizationModel(
-            rootPath = "/data/models/diar_pyannote",
+            rootPath = "/data/models/diar_reverb",
             filesInDirectory = listOf(
-                "segmentation.onnx",
+                "reverb_segmentation.onnx",
                 "segmentation.int8.onnx",
-                "speaker_embedding.onnx",
+                "nemo_en_titanet_large.onnx",
             ),
         )
         assertTrue(diar != null)
-        assertTrue(diar!!.segmentationPath.endsWith("segmentation.int8.onnx"))
-        assertTrue(diar.embeddingPath.endsWith("speaker_embedding.onnx"))
+        assertTrue(diar!!.segmentationPath.endsWith("reverb_segmentation.onnx"))
+        assertTrue(diar.embeddingPath.endsWith("nemo_en_titanet_large.onnx"))
+        assertEquals(0.58f, ModelFormatDetector.recommendedDiarizationMergeSimilarity(diar.embeddingPath), 1e-4f)
 
         val rejectedStt = ModelFormatDetector.detectDiarizationModel(
             rootPath = "/data/models/stt_whisper",
@@ -146,6 +151,20 @@ class AiCapabilitiesAndFormatTest {
             ModelFormatDetector.detectWhisperFeatureDim(
                 encoderPath = "/data/models/stt_whisper-base/base-encoder.int8.onnx",
                 rootPath = "/data/models/stt_whisper-base",
+            )
+        )
+        assertEquals(
+            128,
+            ModelFormatDetector.detectParakeetFeatureDim(
+                encoderPath = "/data/models/stt_parakeet_he_int8/encoder.int8.onnx",
+                rootPath = "/data/models/stt_parakeet_he_int8",
+            )
+        )
+        assertEquals(
+            80,
+            ModelFormatDetector.detectParakeetFeatureDim(
+                encoderPath = "/data/models/stt_parakeet_110m/encoder.int8.onnx",
+                rootPath = "/data/models/stt_parakeet_110m",
             )
         )
     }

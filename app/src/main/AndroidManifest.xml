@@ -2,11 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Deliberately NO android.permission.INTERNET: audio, transcripts and AI stay 100% on-device.
-         Explicitly strip it during manifest merge so no dependency can ever introduce network access. -->
-    <uses-permission
-        android:name="android.permission.INTERNET"
-        tools:node="remove" />
+    <!-- Used strictly for user-initiated, SHA-256-verified AI model downloads (zero telemetry or
+         background network traffic). Designed to be toggled OFF via GrapheneOS App Info ->
+         Permissions -> Network right after models finish downloading. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Optional: auto-discover recordings in Recordings/CallRecordings via MediaStore / GrapheneOS Storage Scopes.
          Users can also grant folder access via the system document picker (SAF) without this permission. -->
@@ -56,15 +56,5 @@
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync"
             tools:node="merge" />
-
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.files"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
     </application>
 </manifest>

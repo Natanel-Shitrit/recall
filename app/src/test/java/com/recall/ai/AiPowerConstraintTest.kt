@@ -191,7 +191,7 @@ class AiPowerConstraintTest {
     @Test
     fun roundTripsPersistedQueueAndHandlesCorruptInputSafely() {
         val jobs = listOf(
-            QueuedAiJob(101L, CallProcessingWorker.MODE_PROCESS_SINGLE, force = true),
+            QueuedAiJob(101L, CallProcessingWorker.MODE_PROCESS_SINGLE, force = true, skipConditioning = true),
             QueuedAiJob(202L, CallProcessingWorker.MODE_REINDEX_EMBEDDINGS, force = false),
         )
         val encoded = QueuedAiJobCodec.encode(jobs)

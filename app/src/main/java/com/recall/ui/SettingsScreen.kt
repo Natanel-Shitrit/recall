@@ -29,6 +29,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -41,6 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,23 +56,31 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.recall.R
+import com.recall.ai.NetworkGuard
+import com.recall.ai.NetworkStatus
 import com.recall.app
+import com.recall.data.AppSettings
 import com.recall.data.CallRecordingsScanner
 import com.recall.data.DiagLog
+import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     status: SetupStatus,
+    networkStatus: NetworkStatus,
     onStatusChanged: () -> Unit,
     onBack: () -> Unit,
+    onOpenCorrections: () -> Unit,
+    onOpenSetup: () -> Unit,
     onOpenDiagnostics: () -> Unit,
 ) {
     val context = LocalContext.current
     val app = context.app
     val store = app.settings
     val settings by store.flow.collectAsStateWithLifecycle()
-    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+    val myVoiceSamples by app.voiceProfile.sampleCount.collectAsStateWithLifecycle()
+    val corrections by app.store.corrections.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
 
     val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -80,8 +90,59 @@ fun SettingsScreen(
         }
     }
 
+    SettingsScreenContent(
+        status = status,
+        settings = settings,
+        networkStatus = networkStatus,
+        myVoiceSampleCount = myVoiceSamples,
+        correctionRuleCount = corrections.size,
+        onBack = onBack,
+        onOpenNetworkSettings = { NetworkGuard.openAppNetworkSettings(context) },
+        onChooseFolder = { folderLauncher.launch(CallRecordingsScanner.initialCallRecordingsTreeUri()) },
+        onScanNow = {
+            app.syncRecordingsAsync(force = true)
+            Toast.makeText(context, "Scanning CallRecordings…", Toast.LENGTH_SHORT).show()
+        },
+        onToggleMediaStore = { v -> store.update { it.copy(useMediaStoreScan = v) } },
+        onToggleDynamicColor = { v -> store.update { it.copy(useDynamicColor = v) } },
+        onForgetMyVoice = {
+            scope.launch {
+                app.aiCoordinator.forgetMyVoice()
+                Toast.makeText(context, "Voice profile cleared", Toast.LENGTH_SHORT).show()
+            }
+        },
+        onOpenCorrections = onOpenCorrections,
+        onOpenSetup = onOpenSetup,
+        onOpenDiagnostics = onOpenDiagnostics,
+        aiSection = { AiSettingsSection(networkStatus = networkStatus) },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreenContent(
+    status: SetupStatus,
+    settings: AppSettings,
+    networkStatus: NetworkStatus,
+    myVoiceSampleCount: Int,
+    correctionRuleCount: Int,
+    onBack: () -> Unit,
+    onOpenNetworkSettings: () -> Unit,
+    onChooseFolder: () -> Unit,
+    onScanNow: () -> Unit,
+    onToggleMediaStore: (Boolean) -> Unit,
+    onToggleDynamicColor: (Boolean) -> Unit,
+    onForgetMyVoice: () -> Unit,
+    onOpenCorrections: () -> Unit,
+    onOpenSetup: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
+    aiSection: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+
     Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        modifier = modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
             TopAppBar(
                 title = { Text("Settings") },
@@ -99,8 +160,15 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
-                .padding(bottom = 28.dp)
+                .padding(bottom = 28.dp),
         ) {
+            SectionTitle("Privacy & Network")
+            PrivacyNetworkCard(
+                networkStatus = networkStatus,
+                onOpenNetworkSettings = onOpenNetworkSettings,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+
             SectionTitle("GrapheneOS CallRecordings")
             SettingsCard {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
@@ -127,15 +195,10 @@ fun SettingsScreen(
                         modifier = Modifier.padding(start = 32.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        FilledTonalButton(onClick = {
-                            folderLauncher.launch(CallRecordingsScanner.initialCallRecordingsTreeUri())
-                        }) {
+                        FilledTonalButton(onClick = onChooseFolder) {
                             Text(if (settings.folderTreeUri == null) "Choose folder" else "Change folder")
                         }
-                        TextButton(onClick = {
-                            app.syncRecordingsAsync(force = true)
-                            Toast.makeText(context, "Scanning CallRecordings…", Toast.LENGTH_SHORT).show()
-                        }) { Text("Scan now") }
+                        TextButton(onClick = onScanNow) { Text("Scan now") }
                     }
                 }
                 HorizontalDivider(
@@ -144,40 +207,77 @@ fun SettingsScreen(
                 )
                 SwitchRow(
                     title = "Also scan MediaStore / Storage Scopes",
-                    description = "Fallback scan of Recordings/CallRecordings when Audio permission or GrapheneOS Storage Scopes is granted.",
+                    description = "Fallback scan of Recordings/CallRecordings when Audio permission or Storage Scopes is granted.",
                     checked = settings.useMediaStoreScan,
-                ) { v -> store.update { it.copy(useMediaStoreScan = v) } }
+                    onChange = onToggleMediaStore,
+                )
             }
 
             SectionTitle("On-Device AI")
-            AiSettingsSection()
+            aiSection()
+
+            SectionTitle("Transcripts & Voice")
+            SettingsCard {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
+                    Text("Your voice (“Me”)", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        text = if (myVoiceSampleCount > 0) {
+                            "Enrolled from $myVoiceSampleCount call sample(s) on-device to automatically label you as “You”."
+                        } else {
+                            "Not enrolled yet. Tap your speaker label inside any transcribed call and choose “This is me”."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (myVoiceSampleCount > 0) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(onClick = onForgetMyVoice) {
+                            Text("Forget my voice")
+                        }
+                    }
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                )
+                NavigationRow(
+                    iconRes = R.drawable.ic_sparkle,
+                    title = "Common corrections",
+                    subtitle = if (correctionRuleCount > 0) {
+                        "$correctionRuleCount replacement rule(s) applied automatically"
+                    } else {
+                        "Auto-fix recurring misheard names, companies, or Hebrew/English words"
+                    },
+                    onClick = onOpenCorrections,
+                )
+            }
 
             SectionTitle("Appearance")
             SettingsCard {
                 SwitchRow(
                     title = "Use wallpaper colors",
-                    description = "Switch between Recall's built-in sage palette and Android Material You dynamic colors.",
+                    description = "Switch between Recall’s built-in sage palette and Material You dynamic colors.",
                     checked = settings.useDynamicColor,
-                ) { v -> store.update { it.copy(useDynamicColor = v) } }
+                    onChange = onToggleDynamicColor,
+                )
             }
 
-            SectionTitle("Setup")
-            SetupCard(
-                status = status,
-                onStatusChanged = onStatusChanged,
-                showCompleted = true,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
-
-            SectionTitle("Privacy")
-            PrivacyPillCard(modifier = Modifier.padding(horizontal = 16.dp))
-
-            SectionTitle("Troubleshooting")
+            SectionTitle("Setup & Diagnostics")
             SettingsCard {
+                NavigationRow(
+                    iconRes = R.drawable.ic_folder,
+                    title = "Guided setup & model downloads",
+                    subtitle = if (status.ready) "Re-open numbered setup checklist" else "Finish connecting CallRecordings",
+                    onClick = onOpenSetup,
+                )
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                )
                 NavigationRow(
                     iconRes = R.drawable.ic_terminal,
                     title = "Diagnostic log",
-                    subtitle = "Technical sync events only — never phone numbers or names",
+                    subtitle = "Technical sync & AI events only — zero personal info",
                     onClick = onOpenDiagnostics,
                 )
             }
@@ -186,20 +286,11 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SettingsCard(content: @Composable () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp),
-    ) {
-        Column { content() }
-    }
-}
-
-@Composable
-private fun PrivacyPillCard(modifier: Modifier = Modifier) {
+private fun PrivacyNetworkCard(
+    networkStatus: NetworkStatus,
+    onOpenNetworkSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -209,40 +300,79 @@ private fun PrivacyPillCard(modifier: Modifier = Modifier) {
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(38.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer),
+                        .background(
+                            if (networkStatus.hasNetworkAccess) {
+                                MaterialTheme.colorScheme.tertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            }
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_shield),
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(18.dp),
+                        tint = if (networkStatus.hasNetworkAccess) {
+                            MaterialTheme.colorScheme.onTertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        },
+                        modifier = Modifier.size(19.dp),
                     )
                 }
-                Spacer(Modifier.width(12.dp))
-                Column {
+                Column(Modifier.weight(1f)) {
                     Text(
-                        text = "Built for GrapheneOS privacy",
+                        text = if (networkStatus.hasNetworkAccess) {
+                            "Network access is ON"
+                        } else {
+                            "100% Offline · Network Off"
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "Read-only companion for native Dialer recordings",
+                        text = if (networkStatus.hasNetworkAccess) {
+                            "Used strictly for model downloads you start. Turn off in App Info when finished."
+                        } else {
+                            "Recall stays offline by default. Temporarily enable Network in App Info only to download AI models."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
+
+            FilledTonalButton(onClick = onOpenNetworkSettings) {
+                Text(
+                    if (networkStatus.hasNetworkAccess) "Disable Network in App Info"
+                    else "Enable Network in App Info"
+                )
+            }
+
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            PrivacyGuaranteeRow("100% offline — no internet permission")
+            PrivacyGuaranteeRow("Zero background traffic, telemetry, or cloud APIs")
             PrivacyGuaranteeRow("No microphone, recording, or accessibility permissions")
-            PrivacyGuaranteeRow("Zero personal info in diagnostic logs")
+            PrivacyGuaranteeRow("All downloaded models are SHA-256 verified")
         }
+    }
+}
+
+@Composable
+private fun SettingsCard(content: @Composable () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+    ) {
+        Column { content() }
     }
 }
 
@@ -256,11 +386,7 @@ private fun PrivacyGuaranteeRow(text: String) {
             modifier = Modifier.size(16.dp),
         )
         Spacer(Modifier.width(10.dp))
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
+        Text(text = text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
     }
 }
 
@@ -287,11 +413,7 @@ private fun NavigationRow(
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.width(8.dp))
         Icon(
@@ -324,11 +446,7 @@ private fun SwitchRow(title: String, description: String, checked: Boolean, onCh
     ) {
         Column(Modifier.weight(1f).padding(end = 16.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                description,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Switch(checked = checked, onCheckedChange = onChange)
     }
@@ -343,7 +461,6 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
     val verticalScroll = rememberScrollState()
     var initialScrollDone by remember { mutableStateOf(false) }
 
-    // Auto-scroll to newest log entries on open and whenever new lines arrive while near the bottom.
     LaunchedEffect(lines.lastOrNull(), verticalScroll.maxValue) {
         if (lines.isEmpty() || verticalScroll.maxValue == 0) return@LaunchedEffect
         val nearBottom = !initialScrollDone || (verticalScroll.maxValue - verticalScroll.value) <= 200
@@ -390,10 +507,7 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
                         },
                         enabled = text.isNotEmpty(),
                     ) { Text("Copy") }
-                    TextButton(
-                        onClick = { DiagLog.clear() },
-                        enabled = text.isNotEmpty(),
-                    ) { Text("Clear") }
+                    TextButton(onClick = { DiagLog.clear() }, enabled = text.isNotEmpty()) { Text("Clear") }
                 },
             )
         },
@@ -431,38 +545,8 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
             }
 
             if (text.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(56.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_terminal),
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(26.dp),
-                            )
-                        }
-                        Text(
-                            text = "Nothing logged yet",
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        Text(
-                            text = "Events will stream here live as Recall scans or runs AI.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("Nothing logged yet", style = MaterialTheme.typography.titleSmall)
                 }
             } else {
                 Surface(

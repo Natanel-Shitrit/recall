@@ -58,6 +58,16 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = appSigning
         }
+        // Non-debuggable, non-R8 local iteration build: full ART/Compose speed on-device,
+        // same signing key as release, and ~15–25 s incremental builds instead of 3 min of R8.
+        create("fastRelease") {
+            initWith(getByName("release"))
+            isDebuggable = false
+            isMinifyEnabled = false
+            isShrinkResources = false
+            signingConfig = appSigning
+            matchingFallbacks += listOf("release")
+        }
     }
 
     packaging {
@@ -79,6 +89,14 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
+    }
+}
+
+// Skip Lint Vital on fastRelease local iteration builds (full lint still runs on release & CI).
+tasks.configureEach {
+    if (name.contains("FastRelease") && name.contains("Lint", ignoreCase = true)) {
+        enabled = false
     }
 }
 
@@ -109,4 +127,8 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
+    testImplementation(libs.robolectric)
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.compose.ui.test.junit4)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
 }
