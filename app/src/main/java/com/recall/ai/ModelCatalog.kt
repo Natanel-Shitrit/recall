@@ -168,7 +168,7 @@ object ModelCatalog {
         files = listOf(
             DownloadableFileSpec(
                 fileName = "llm_google_gemma-3-4b-it-Q4_K_M.gguf",
-                url = "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/71506238f970075ca85125cd749c28b1b0eee48e/google_gemma-3-4b-it-Q4_K_M.gguf",
+                url = "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/71506238f970075ca85125cd749c28b1b0eee84e/google_gemma-3-4b-it-Q4_K_M.gguf",
                 sizeBytes = 2_489_758_112L,
                 sha256 = "4996030242583a40aa151ff93f49ed787ac8c25e4120c3ae4588b2e2a7d1ae94",
             ),
