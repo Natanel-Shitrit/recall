@@ -111,9 +111,22 @@ class CallProcessingCoordinator(
 
     init {
         loadPersistedQueue()
+        pruneOrphanedTempWavs()
         if (observeWorkManager) {
             startObservingWorkAndPower()
             startObservingPowerPolicy()
+        }
+    }
+
+    /** Deletes orphaned `ai_wav_*.wav` temp files left behind by process kills / OOMs. */
+    private fun pruneOrphanedTempWavs() {
+        runCatching {
+            val cutoffMs = System.currentTimeMillis() - 3_600_000L
+            appContext.cacheDir
+                .listFiles { f -> f.isFile && f.name.startsWith("ai_wav_") && f.name.endsWith(".wav") }
+                ?.forEach { f ->
+                    if (f.lastModified() < cutoffMs) f.delete()
+                }
         }
     }
 
@@ -502,6 +515,7 @@ class CallProcessingCoordinator(
                     currentCoroutineContext().ensureActive()
                     if (isCancelledRun(gen) || store.getById(recordingId) == null) return@withContext
 
+                    val ownerVec = voiceProfile?.load()
                     val out = transcriptionEngine.transcribe(
                         wavFile = tempWav,
                         model = sttDescriptor,
@@ -510,6 +524,7 @@ class CallProcessingCoordinator(
                         diarization = diarizationDescriptor,
                         diarizationSpeakers = cfg.diarizationSpeakers,
                         enableVoiceSplit = cfg.enableVoiceSplit,
+                        ownerVoiceprint = ownerVec,
                         onProgress = { detail, stageFraction ->
                             if (!isCancelledRun(gen)) {
                                 val overall = stageFraction?.let { (0.04f + it.coerceIn(0f, 1f) * (sttWeight - 0.04f)) }
@@ -537,9 +552,8 @@ class CallProcessingCoordinator(
                     detectedLanguage = out.language
                     store.saveTranscript(recordingId, transcript, segments, out.language)
                     if (out.speakerVoices.isNotEmpty()) {
-                        val ownerVec = voiceProfile?.load()
                         val matchedOwner = if (ownerVec != null) {
-                            VoiceMatcher.pickOwner(ownerVec, out.speakerVoices)
+                            VoiceMatcher.pickOwner(ownerVec, out.speakerVoices, narrowband = out.isNarrowband)
                         } else {
                             null
                         }
@@ -693,7 +707,8 @@ class CallProcessingCoordinator(
             if (!isCancelledRun(gen) && store.getById(recordingId) != null) {
                 val msg = t.message?.take(240) ?: t.javaClass.simpleName
                 DiagLog.log("ai: resummarize error (id=$recordingId, type=${t.javaClass.simpleName})")
-                store.setAiStatus(recordingId, AiStatus.ERROR, msg)
+                // Preserve DONE status since the transcript itself is intact; surface failure via lastError.
+                store.setAiStatus(recordingId, AiStatus.DONE)
                 _state.update { it.copy(lastError = msg) }
             }
         } finally {
@@ -1050,7 +1065,7 @@ class CallProcessingCoordinator(
         val existingIds = store.recordings.value.mapTo(HashSet()) { it.id }
         val queuedFromStore = store.recordings.value
             .filter { it.aiStatus == AiStatus.QUEUED }
-            .map { QueuedAiJob(it.id, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false) }
+            .map { QueuedAiJob(it.id, CallProcessingWorker.MODE_PROCESS_SINGLE, force = false, skipConditioning = true) }
         val jobs = synchronized(queueLock) {
             val all = ArrayList<QueuedAiJob>(pendingJobs.size + queuedFromStore.size)
             for (job in pendingJobs.values) {

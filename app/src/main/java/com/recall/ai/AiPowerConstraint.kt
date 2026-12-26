@@ -26,7 +26,7 @@ internal data class QueuedAiJob(
     val recordingId: Long,
     val mode: String,
     val force: Boolean = false,
-    val skipConditioning: Boolean = false,
+    val skipConditioning: Boolean = true,
 )
 
 /** Contiguous batch of queued jobs sharing the same worker mode and force flag, capped for WorkManager Data limits. */
@@ -34,7 +34,7 @@ internal data class QueuedAiJobBatch(
     val mode: String,
     val force: Boolean,
     val recordingIds: List<Long>,
-    val skipConditioning: Boolean = false,
+    val skipConditioning: Boolean = true,
 )
 
 /**
@@ -49,7 +49,7 @@ internal object QueuedAiJobCodec {
                 .put("id", job.recordingId)
                 .put("m", job.mode)
                 .put("f", job.force)
-            if (job.skipConditioning) obj.put("sc", true)
+                .put("sc", job.skipConditioning)
             arr.put(obj)
         }
         return arr.toString()
@@ -67,7 +67,7 @@ internal object QueuedAiJobCodec {
                 val mode = obj.optString("m", CallProcessingWorker.MODE_PROCESS_SINGLE)
                     .ifBlank { CallProcessingWorker.MODE_PROCESS_SINGLE }
                 val force = obj.optBoolean("f", false)
-                val skipConditioning = obj.optBoolean("sc", false)
+                val skipConditioning = obj.optBoolean("sc", true)
                 out.add(QueuedAiJob(recordingId = id, mode = mode, force = force, skipConditioning = skipConditioning))
             }
             out

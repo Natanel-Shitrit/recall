@@ -91,4 +91,47 @@ class VoiceProfileAndSplitTest {
         assertEquals(1, noSplit.size)
         assertEquals(0, noSplit.single().speaker)
     }
+
+    @Test
+    fun voiceSplitterSnapsMidTurnBoundaryToNearbyAudioPause() {
+        val turns = listOf(DiarizationTurn(startMs = 0L, endMs = 6_000L, speaker = 0))
+        val split = VoiceSplitter.resplit(
+            turns = turns,
+            speakers = listOf(0, 1),
+            pauseTimestampsMs = listOf(3_180L),
+            scoreWindow = { winStartMs, winEndMs ->
+                val mid = (winStartMs + winEndMs) / 2L
+                if (mid < 3_000L) floatArrayOf(0.85f, 0.15f) else floatArrayOf(0.10f, 0.90f)
+            },
+        )
+        assertEquals(2, split.size)
+        assertEquals(3_180L, split[0].endMs)
+        assertEquals(3_180L, split[1].startMs)
+    }
+
+    @Test
+    fun rescueCollapsedOwnerCallSplitsTwoPartyCallAndRejectsTrueMonologue() {
+        val collapsed = listOf(DiarizationTurn(startMs = 0L, endMs = 8_000L, speaker = 0))
+        // First 4 s is strongly "Me" (sim 0.80), next 4 s is clearly remote caller (sim 0.12), pause at 4_050 ms.
+        val rescued = VoiceSplitter.rescueCollapsedOwnerCall(
+            turns = collapsed,
+            pauseTimestampsMs = listOf(4_050L),
+            scoreOwnerWindow = { ws, we ->
+                val mid = (ws + we) / 2L
+                if (mid < 4_000L) 0.80f else 0.12f
+            },
+        )
+        assertTrue("Expected collapsed 2-party call to be rescued into 2 turns", rescued != null && rescued.size == 2)
+        assertEquals(0, rescued!![0].speaker)
+        assertEquals(1, rescued[1].speaker)
+        assertEquals(4_050L, rescued[0].endMs)
+        assertEquals(4_050L, rescued[1].startMs)
+
+        // True 1-speaker monologue (all windows strong owner) must return null.
+        val monologue = VoiceSplitter.rescueCollapsedOwnerCall(
+            turns = collapsed,
+            scoreOwnerWindow = { _, _ -> 0.78f },
+        )
+        assertNull("True 1-speaker monologue should NOT be split", monologue)
+    }
 }

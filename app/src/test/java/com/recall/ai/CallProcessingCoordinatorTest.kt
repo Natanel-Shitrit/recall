@@ -89,6 +89,7 @@ class CallProcessingCoordinatorTest {
         val ownerVec = floatArrayOf(1f, 0f, 0f)
         val callerVec = floatArrayOf(0f, 1f, 0f)
 
+        var lastOwnerPassed: FloatArray? = null
         val fakeStt = object : TranscriptionEngine {
             override suspend fun transcribe(
                 wavFile: File,
@@ -98,8 +99,10 @@ class CallProcessingCoordinatorTest {
                 diarization: DiarizationModelDescriptor?,
                 diarizationSpeakers: Int,
                 enableVoiceSplit: Boolean,
+                ownerVoiceprint: FloatArray?,
                 onProgress: (detail: String, fraction: Float?) -> Unit,
             ): TranscriptOutput {
+                lastOwnerPassed = ownerVoiceprint
                 onProgress("Transcribing…", 0.5f)
                 return TranscriptOutput(
                     fullText = "שלום דיברנו על גוגל קלאוד בסדר גמור",
@@ -174,9 +177,10 @@ class CallProcessingCoordinatorTest {
         assertEquals(0, store.getById(id1)!!.ownerSpeaker)
         assertEquals(0, store.getById(id2)!!.ownerSpeaker)
 
-        // Future call automatically picks up ownerSpeaker = 0 during transcription!
+        // Future call automatically passes ownerVoiceprint INTO diarization and picks up ownerSpeaker = 0!
         val id3 = seedRecording("content://test/call_3", "אבי ישראלי")
         coordinator.processRecordingNow(id3, force = true, skipConditioning = true)
+        assertNotNull("Expected enrolled owner voiceprint passed into TranscriptionEngine", lastOwnerPassed)
         assertEquals(0, store.getById(id3)!!.ownerSpeaker)
 
         // Forgetting voice clears automatic owner labels while preserving manual ones
@@ -198,6 +202,7 @@ class CallProcessingCoordinatorTest {
                 diarization: DiarizationModelDescriptor?,
                 diarizationSpeakers: Int,
                 enableVoiceSplit: Boolean,
+                ownerVoiceprint: FloatArray?,
                 onProgress: (detail: String, fraction: Float?) -> Unit,
             ): TranscriptOutput {
                 onProgress("Transcribing…", 0.25f)

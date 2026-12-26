@@ -17,17 +17,26 @@ import kotlin.math.roundToInt
 object VoiceMatcher {
     const val OWNER_MIN_SIMILARITY = 0.50f
     const val OWNER_MIN_MARGIN = 0.15f
+    // Controlled codec tests proved 8 kHz 12 kbps AAC drops wideband->AAC CAM++-EN cosine by
+    // -0.25..-0.32 while preserving inter-speaker margin; gate narrowband calls on margin >= 0.16.
+    const val OWNER_MIN_SIMILARITY_NARROWBAND = 0.36f
+    const val OWNER_MIN_MARGIN_NARROWBAND = 0.16f
 
     /**
      * Picks the speaker ID matching [ownerProfile] among [speakerVoices], requiring
      * cosine similarity >= [minSimilarity] and a margin >= [minMargin] over the runner-up.
+     * When [narrowband] is true and caller did not override thresholds, uses narrowband-calibrated
+     * thresholds so 8 kHz low-bitrate `.m4a`/`.amr` calls still identify "You".
      */
     fun pickOwner(
         ownerProfile: FloatArray,
         speakerVoices: Map<Int, FloatArray>,
         minSimilarity: Float = OWNER_MIN_SIMILARITY,
         minMargin: Float = OWNER_MIN_MARGIN,
+        narrowband: Boolean = false,
     ): Int? {
+        val effMinSim = if (narrowband && minSimilarity == OWNER_MIN_SIMILARITY) OWNER_MIN_SIMILARITY_NARROWBAND else minSimilarity
+        val effMinMargin = if (narrowband && minMargin == OWNER_MIN_MARGIN) OWNER_MIN_MARGIN_NARROWBAND else minMargin
         if (ownerProfile.isEmpty() || speakerVoices.isEmpty()) return null
         val ownerUnit = VectorCodec.l2Normalize(ownerProfile)
         var bestId: Int? = null
@@ -45,8 +54,8 @@ object VoiceMatcher {
             }
         }
         val winner = bestId ?: return null
-        if (bestSim < minSimilarity) return null
-        if (speakerVoices.size >= 2 && secondSim > -1.5f && (bestSim - secondSim) < minMargin) {
+        if (bestSim < effMinSim) return null
+        if (speakerVoices.size >= 2 && secondSim > -1.5f && (bestSim - secondSim) < effMinMargin) {
             return null
         }
         return winner
@@ -98,6 +107,11 @@ object VoiceSplitter {
     const val SCORE_MARGIN = 0.10f
     const val MIN_RUN_MS = 1_000L
     const val MIN_PIECE_MS = 250L
+    const val PAUSE_SNAP_RADIUS_MS = 450L
+    const val OWNER_RESCUE_MIN_CALL_MS = 6_000L
+    const val OWNER_RESCUE_STRONG_SIM = 0.55f
+    const val OWNER_RESCUE_OTHER_MAX_SIM = 0.32f
+    const val OWNER_RESCUE_MIN_EACH_MS = 1_500L
 
     /** Returns sliding window start timestamps (ms) covering [turnStartMs, turnEndMs]. */
     fun windowStartsMs(turnStartMs: Long, turnEndMs: Long): List<Long> {
@@ -116,12 +130,15 @@ object VoiceSplitter {
     }
 
     /**
-     * Re-splits turns using [scoreWindow], which returns cosine scores aligned with [speakers]
-     * for `[winStartMs, winEndMs]`, or null if no embedding could be extracted.
+     * Re-splits exclusive (non-overlapping) turns using [scoreWindow], which returns cosine scores
+     * aligned with [speakers] for `[winStartMs, winEndMs]`, or null if no embedding could be
+     * extracted. When [pauseTimestampsMs] is provided, split boundaries snap to the nearest real
+     * acoustic pause within ±[PAUSE_SNAP_RADIUS_MS].
      */
     fun resplit(
         turns: List<DiarizationTurn>,
         speakers: List<Int>,
+        pauseTimestampsMs: List<Long> = emptyList(),
         scoreWindow: (winStartMs: Long, winEndMs: Long) -> FloatArray?,
     ): List<DiarizationTurn> {
         if (turns.isEmpty() || speakers.size < 2) return turns
@@ -138,9 +155,152 @@ object VoiceSplitter {
                 continue
             }
             val scores = starts.map { s -> scoreWindow(s, (s + WINDOW_MS).coerceAtMost(turn.endMs)) }
-            out += splitSingleTurn(turn, sortedSpeakers, ownIdx, starts, scores)
+            val pieces = splitSingleTurn(turn, sortedSpeakers, ownIdx, starts, scores)
+            out += snapSplitBoundariesToPauses(pieces, pauseTimestampsMs)
         }
         return mergeAdjacentSameSpeaker(out)
+    }
+
+    /**
+     * Rescues a call that Stage 1+2 collapsed to a single speaker when the user's enrolled `"Me"`
+     * voiceprint is available: slides 1.5 s windows across active turns and splits the call into
+     * `"Me"` vs `"Other"` if BOTH >= [OWNER_RESCUE_MIN_EACH_MS] of strong owner speech
+     * (`sim >= 0.55`) AND >= [OWNER_RESCUE_MIN_EACH_MS] of clear non-owner speech (`sim <= 0.32`)
+     * are found. Returns null if the call appears to truly be a 1-speaker monologue.
+     */
+    fun rescueCollapsedOwnerCall(
+        turns: List<DiarizationTurn>,
+        pauseTimestampsMs: List<Long> = emptyList(),
+        scoreOwnerWindow: (winStartMs: Long, winEndMs: Long) -> Float?,
+    ): List<DiarizationTurn>? {
+        if (turns.isEmpty()) return null
+        val totalSpeechMs = turns.sumOf { (it.endMs - it.startMs).coerceAtLeast(0L) }
+        if (totalSpeechMs < OWNER_RESCUE_MIN_CALL_MS) return null
+
+        val rawPieces = ArrayList<DiarizationTurn>()
+        var strongOwnerMs = 0L
+        var strongOtherMs = 0L
+        val midThreshold = (OWNER_RESCUE_STRONG_SIM + OWNER_RESCUE_OTHER_MAX_SIM) * 0.5f
+
+        for (turn in turns.sortedBy { it.startMs }) {
+            val dur = turn.endMs - turn.startMs
+            if (dur < WINDOW_MS) {
+                val sc = scoreOwnerWindow(turn.startMs, turn.endMs)
+                val sp = when {
+                    sc != null && sc >= midThreshold -> 0
+                    sc != null -> 1
+                    else -> rawPieces.lastOrNull()?.speaker ?: 0
+                }
+                if (sc != null && sc >= OWNER_RESCUE_STRONG_SIM) strongOwnerMs += dur
+                if (sc != null && sc <= OWNER_RESCUE_OTHER_MAX_SIM) strongOtherMs += dur
+                rawPieces += turn.copy(speaker = sp)
+                continue
+            }
+
+            val starts = ArrayList<Long>()
+            var s = turn.startMs
+            while (s + WINDOW_MS <= turn.endMs) {
+                starts += s
+                s += HOP_MS
+            }
+            val tail = turn.endMs - WINDOW_MS
+            if (starts.isNotEmpty() && tail > starts.last()) starts += tail
+
+            val cellCount = ceil(dur.toDouble() / CELL_MS.toDouble()).toInt().coerceAtLeast(1)
+            val sumSim = FloatArray(cellCount)
+            val counts = IntArray(cellCount)
+            for (ws in starts) {
+                val sim = scoreOwnerWindow(ws, (ws + WINDOW_MS).coerceAtMost(turn.endMs)) ?: continue
+                val rel = (ws - turn.startMs).toDouble()
+                val c0 = (rel / CELL_MS).roundToInt().coerceIn(0, cellCount - 1)
+                val c1 = ((rel + WINDOW_MS) / CELL_MS).roundToInt().coerceIn(c0 + 1, cellCount)
+                for (c in c0 until c1) {
+                    sumSim[c] += sim
+                    counts[c]++
+                }
+            }
+            val firstCovered = (0 until cellCount).firstOrNull { counts[it] > 0 }
+            if (firstCovered == null) {
+                rawPieces += turn.copy(speaker = rawPieces.lastOrNull()?.speaker ?: 0)
+                continue
+            }
+            val lastCovered = (cellCount - 1 downTo 0).first { counts[it] > 0 }
+            val labels = IntArray(cellCount)
+            for (c in firstCovered..lastCovered) {
+                val avg = if (counts[c] > 0) sumSim[c] / counts[c] else midThreshold
+                val cellDur = minOf(turn.endMs, turn.startMs + (c + 1) * CELL_MS) - (turn.startMs + c * CELL_MS)
+                if (avg >= OWNER_RESCUE_STRONG_SIM) strongOwnerMs += cellDur
+                if (avg <= OWNER_RESCUE_OTHER_MAX_SIM) strongOtherMs += cellDur
+                labels[c] = if (avg >= midThreshold) 0 else 1
+            }
+            for (c in 0 until firstCovered) labels[c] = labels[firstCovered]
+            for (c in (lastCovered + 1) until cellCount) labels[c] = labels[lastCovered]
+
+            // Group runs and suppress tiny < MIN_RUN_MS flickers
+            data class Run(val c0: Int, val c1: Int, var sp: Int)
+            val runs = ArrayList<Run>()
+            var c = 0
+            while (c < cellCount) {
+                var end = c
+                while (end + 1 < cellCount && labels[end + 1] == labels[c]) end++
+                runs += Run(c, end, labels[c])
+                c = end + 1
+            }
+            for (i in runs.indices) {
+                val r = runs[i]
+                val rDur = minOf(turn.endMs, turn.startMs + (r.c1 + 1) * CELL_MS) - (turn.startMs + r.c0 * CELL_MS)
+                if (rDur < MIN_RUN_MS && runs.size > 1) {
+                    val prevSp = runs.getOrNull(i - 1)?.sp
+                    val nextSp = runs.getOrNull(i + 1)?.sp
+                    if (prevSp != null && prevSp == nextSp) r.sp = prevSp
+                }
+            }
+            val turnPieces = ArrayList<DiarizationTurn>()
+            for (r in runs) {
+                val t0 = turn.startMs + r.c0 * CELL_MS
+                val t1 = minOf(turn.endMs, turn.startMs + (r.c1 + 1) * CELL_MS)
+                if (turnPieces.isNotEmpty() && turnPieces.last().speaker == r.sp) {
+                    val prev = turnPieces.removeAt(turnPieces.lastIndex)
+                    turnPieces += prev.copy(endMs = t1)
+                } else {
+                    turnPieces += DiarizationTurn(startMs = t0, endMs = t1, speaker = r.sp, confidence = turn.confidence)
+                }
+            }
+            rawPieces += snapSplitBoundariesToPauses(turnPieces, pauseTimestampsMs)
+        }
+
+        if (strongOwnerMs < OWNER_RESCUE_MIN_EACH_MS || strongOtherMs < OWNER_RESCUE_MIN_EACH_MS) {
+            return null
+        }
+
+        // Normalize speaker IDs in order of first appearance (0, 1).
+        val merged = mergeAdjacentSameSpeaker(rawPieces)
+        if (merged.map { it.speaker }.distinct().size < 2) return null
+        val order = LinkedHashMap<Int, Int>()
+        return merged.map { t -> t.copy(speaker = order.getOrPut(t.speaker) { order.size }) }
+    }
+
+    internal fun snapSplitBoundariesToPauses(
+        pieces: List<DiarizationTurn>,
+        pauseTimestampsMs: List<Long>,
+    ): List<DiarizationTurn> {
+        if (pieces.size <= 1 || pauseTimestampsMs.isEmpty()) return pieces
+        val mutable = pieces.toMutableList()
+        for (i in 0 until mutable.size - 1) {
+            val left = mutable[i]
+            val right = mutable[i + 1]
+            if (left.speaker == right.speaker || left.endMs != right.startMs) continue
+            val boundary = left.endMs
+            val bestPause = pauseTimestampsMs
+                .filter { p -> kotlin.math.abs(p - boundary) <= PAUSE_SNAP_RADIUS_MS }
+                .minByOrNull { p -> kotlin.math.abs(p - boundary) }
+                ?: continue
+            if (bestPause - left.startMs >= MIN_PIECE_MS && right.endMs - bestPause >= MIN_PIECE_MS) {
+                mutable[i] = left.copy(endMs = bestPause)
+                mutable[i + 1] = right.copy(startMs = bestPause)
+            }
+        }
+        return mutable
     }
 
     internal fun splitSingleTurn(
