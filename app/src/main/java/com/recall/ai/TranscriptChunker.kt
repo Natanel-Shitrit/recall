@@ -9,6 +9,7 @@ data class TranscriptOutput(
     val fullText: String,
     val segments: List<TranscriptSegment>,
     val speakerVoices: Map<Int, FloatArray> = emptyMap(),
+    val isNarrowband: Boolean = false,
 )
 
 /**
@@ -60,13 +61,81 @@ object WhisperOutputParser {
 object SherpaTokenSegmenter {
     private val SENTENCE_END = setOf('.', '?', '!')
     private val CLAUSE_END = setOf(',', ';', ':', '–', '—')
+    private val SHORT_BACKCHANNELS = setOf(
+        "כן", "לא", "אוקיי", "אוקי", "נכון", "בסדר", "רגע", "טוב", "תודה", "סבבה", "מעולה", "ביי", "הלו",
+        "אה", "יאללה", "יופי", "בטח", "אחלה", "בדיוק", "ברור", "הבנתי", "סגור", "שנייה", "שניה", "וואלה", "היי", "הי", "שלום",
+        "yes", "no", "yeah", "yep", "ok", "okay", "right", "sure", "thanks", "bye", "hello", "uh-huh",
+    )
 
-    private data class TimedWord(
+    data class TimedWord(
         val text: String,
         val startMs: Long,
         val endMs: Long,
         var speaker: Int = -1,
     )
+
+    data class WindowWordExtraction(
+        val words: List<TimedWord>,
+        val usedProportionalFallback: Boolean,
+        val tokenSpanCount: Int = words.size,
+    )
+
+    data class GlobalAlignmentResult(
+        val segments: List<TranscriptSegment>,
+        val viterbiSwitches: Int,
+    )
+
+    /**
+     * Extracts [TimedWord]s for a single ASR window BEFORE overlap deduplication so leading-word
+     * trimming can drop exact [TimedWord] entries without ever shifting remaining timestamps.
+     */
+    fun extractWindowWords(
+        fullText: String,
+        tokens: Array<String>,
+        timestampsSec: FloatArray,
+        durationsSec: FloatArray = FloatArray(0),
+        windowOffsetMs: Long = 0L,
+        rawFullText: String = fullText,
+    ): WindowWordExtraction {
+        val cleanFull = fullText.replace(Regex("""\s+"""), " ").trim()
+        if (cleanFull.isEmpty() || tokens.isEmpty() || timestampsSec.isEmpty()) {
+            return WindowWordExtraction(emptyList(), usedProportionalFallback = false)
+        }
+        val cleanRaw = rawFullText.replace(Regex("""\s+"""), " ").trim()
+        return alignWordsToTokenTimestampsDetailed(cleanFull, tokens, timestampsSec, durationsSec, windowOffsetMs, cleanRaw)
+    }
+
+    /**
+     * Groups a call's global [TimedWord] stream into speaker-candidate phrase spans split at
+     * sentence-ending punctuation (`.?!`) or inter-word pauses (`>= pauseSplitMs`). Used by
+     * post-STT ASR-phrase re-diarization when Stage 1 segmentation missed zero-pause speaker switches.
+     */
+    fun buildAsrPhraseTurns(
+        words: List<TimedWord>,
+        pauseSplitMs: Long = 340L,
+        maxPhraseMs: Long = 3_800L,
+    ): List<DiarizationTurn> {
+        if (words.isEmpty()) return emptyList()
+        val out = ArrayList<DiarizationTurn>()
+        var pStart = words[0].startMs
+        var pEnd = words[0].endMs.coerceAtLeast(pStart + 80L)
+        for (i in 1 until words.size) {
+            val prev = words[i - 1]
+            val cur = words[i]
+            val gapMs = (cur.startMs - prev.endMs).coerceAtLeast(0L)
+            val prevSentenceEnd = prev.text.lastOrNull() in SENTENCE_END
+            val durSoFar = pEnd - pStart
+            if (prevSentenceEnd || gapMs >= pauseSplitMs || durSoFar >= maxPhraseMs) {
+                out += DiarizationTurn(startMs = pStart, endMs = pEnd.coerceAtLeast(pStart + 80L), speaker = 0)
+                pStart = cur.startMs
+                pEnd = cur.endMs.coerceAtLeast(pStart + 80L)
+            } else {
+                pEnd = maxOf(pEnd, cur.endMs)
+            }
+        }
+        out += DiarizationTurn(startMs = pStart, endMs = pEnd.coerceAtLeast(pStart + 80L), speaker = 0)
+        return out
+    }
 
     /**
      * Aligns clean words from [cleanFull] onto token-level timestamps from `sherpa-onnx`.
@@ -76,8 +145,7 @@ object SherpaTokenSegmenter {
      * replacement chars in `tokens[i]`, whereas `result.text` (`cleanFull`) is concatenated in C++
      * before UTF-8 conversion and is always intact. Extracting word-start timestamps from `tokens`
      * (ASCII `' '` / SentencePiece `'▁'` prefixes are never split) and attaching them to the clean
-     * words from `cleanFull` keeps Hebrew text 100% lossless AND preserves any post-processing
-     * (`stripRepetitionLoops` / overlap dedup).
+     * words from `cleanFull` keeps Hebrew text 100% lossless AND preserves any post-processing.
      *
      * Also caps each token's effective duration (`<= 450 ms`) and never stretches a word's `endMs`
      * across an inter-turn silence gap to the next word's `startMs`, preventing the last word before
@@ -89,56 +157,105 @@ object SherpaTokenSegmenter {
         timestampsSec: FloatArray,
         durationsSec: FloatArray,
         windowOffsetMs: Long,
-    ): List<TimedWord> {
+    ): List<TimedWord> = alignWordsToTokenTimestampsDetailed(
+        cleanFull = cleanFull,
+        tokens = tokens,
+        timestampsSec = timestampsSec,
+        durationsSec = durationsSec,
+        windowOffsetMs = windowOffsetMs,
+    ).words
+
+    private fun alignWordsToTokenTimestampsDetailed(
+        cleanFull: String,
+        tokens: Array<String>,
+        timestampsSec: FloatArray,
+        durationsSec: FloatArray,
+        windowOffsetMs: Long,
+        rawFull: String = cleanFull,
+    ): WindowWordExtraction {
         val cleanWords = cleanFull.split(' ').filter { it.isNotEmpty() }
-        if (cleanWords.isEmpty()) return emptyList()
+        if (cleanWords.isEmpty()) return WindowWordExtraction(emptyList(), usedProportionalFallback = false)
+        val rawWords = rawFull.split(' ').filter { it.isNotEmpty() }
         val count = minOf(tokens.size, timestampsSec.size)
-        if (count == 0) return emptyList()
+        if (count == 0) return WindowWordExtraction(emptyList(), usedProportionalFallback = false)
 
         // Group tokens into word-level [startMs, endMs] spans using space / '▁' boundaries.
         val tokenSpans = ArrayList<Pair<Long, Long>>()
+        val tokenTimes = ArrayList<Pair<Long, Long>>(count)
         var spanStartMs = -1L
         var spanEndMs = 0L
+        var spanLexTokens = 0
+        var lastFlushEndMs = 0L
+        var pendingSpaceStartMs = -1L
 
         fun flushSpan(nextStartMs: Long?) {
             if (spanStartMs >= 0L) {
                 val naturalEnd = spanEndMs.coerceAtLeast(spanStartMs + 120L)
                 // Never stretch a word across a silence gap to nextStartMs — only tighten if nextStartMs is earlier.
-                val end = if (nextStartMs != null) {
-                    minOf(naturalEnd, nextStartMs).coerceAtLeast(spanStartMs + 40L)
-                } else {
-                    naturalEnd
+                // Preserve strict monotonicity when nextStartMs > spanStartMs (avoid -20/-40 ms overlaps).
+                val end = when {
+                    nextStartMs != null && nextStartMs > spanStartMs -> minOf(naturalEnd, nextStartMs)
+                    nextStartMs != null -> minOf(naturalEnd, spanStartMs + 40L)
+                    else -> naturalEnd
                 }
                 tokenSpans += (windowOffsetMs + spanStartMs) to (windowOffsetMs + end)
+                lastFlushEndMs = maxOf(lastFlushEndMs, end)
             }
             spanStartMs = -1L
             spanEndMs = 0L
+            spanLexTokens = 0
         }
 
         for (i in 0 until count) {
             val raw = tokens[i]
             val tokMs = (timestampsSec[i] * 1000f).toLong().coerceAtLeast(0L)
-            // Cap single-token DTW duration at 450 ms because Whisper DTW assigns any inter-word
-            // silence gap to the preceding token's duration.
+            // Cap single-token DTW duration at 250 ms because Whisper DTW assigns the entire
+            // following inter-turn silence gap to the last sub-token's duration (e.g. 0.7-1.0 s).
             val durMs = if (i < durationsSec.size && durationsSec[i] > 0f) {
-                (durationsSec[i] * 1000f).toLong().coerceIn(60L, 450L)
+                (durationsSec[i] * 1000f).toLong().coerceIn(60L, 250L)
             } else {
                 120L
             }
-            val startsNewWord = raw.startsWith('\u2581') || raw.startsWith(' ')
+            tokenTimes += tokMs to (tokMs + durMs)
+
+            val normalized = raw.replace('\u2581', ' ')
+            val trimmedNorm = normalized.trim()
+            val isPurePunct = trimmedNorm.isNotEmpty() && trimmedNorm.all { it in ".,?!:;…\"'()-–—״׳“”’" }
+            val startsNewWord = (raw.startsWith('\u2581') || raw.startsWith(' ')) && !isPurePunct
             if (startsNewWord && spanStartMs >= 0L) {
                 flushSpan(tokMs)
             }
-            // Note: even if a partial-byte UTF-8 token became empty or '\uFFFD' after JNI conversion,
-            // it still belongs to the current word and contributes its timestamp/duration.
-            val normalized = raw.replace('\u2581', ' ')
-            if (normalized.isBlank() && raw.isNotEmpty()) {
-                // Pure whitespace token: ends previous word without starting a new one.
+            // Space-only OR space + partial UTF-8 '\uFFFD' token (often `b" \xd7"` after JNI strips
+            // invalid UTF-8): flushes previous word and remembers this onset for the next sub-token
+            // so the < 350 ms guard prevents anchoring spanStartMs inside a preceding silence gap.
+            val isSpaceOrPartialUtf8Only = raw.isNotEmpty() &&
+                (raw.startsWith('\u2581') || raw.startsWith(' ')) &&
+                normalized.replace('\uFFFD', ' ').isBlank()
+            if ((normalized.isBlank() && raw.isNotEmpty()) || isSpaceOrPartialUtf8Only) {
                 if (spanStartMs >= 0L) flushSpan(tokMs)
+                pendingSpaceStartMs = tokMs
                 continue
             }
-            if (spanStartMs < 0L) spanStartMs = tokMs
-            spanEndMs = maxOf(spanEndMs, tokMs + durMs)
+            if (spanStartMs < 0L) {
+                spanStartMs = if (pendingSpaceStartMs >= 0L && tokMs - pendingSpaceStartMs < 350L) {
+                    pendingSpaceStartMs
+                } else {
+                    tokMs
+                }
+                pendingSpaceStartMs = -1L
+            } else if (!isPurePunct && spanLexTokens == 1 && tokMs - spanStartMs >= 350L) {
+                // Whisper cross-attention DTW pins a word's leading sub-token at the start of a
+                // silence gap (0.00 s at window start OR immediately after a mid-window pause)
+                // while continuation sub-tokens land at true speech onset 350-4000 ms later.
+                val snapped = (tokMs - 140L).coerceAtLeast(lastFlushEndMs)
+                if (snapped > spanStartMs) spanStartMs = snapped
+            }
+            // Do not let a delayed pure-punctuation token emitted after an inter-turn pause
+            // stretch spanEndMs by 350-900 ms across the silence gap.
+            if (!isPurePunct || spanEndMs == 0L || tokMs - spanEndMs < 180L) {
+                spanEndMs = maxOf(spanEndMs, tokMs + durMs)
+            }
+            if (!isPurePunct) spanLexTokens++
         }
         flushSpan(null)
 
@@ -148,26 +265,90 @@ object SherpaTokenSegmenter {
             tokenSpans += firstMs to lastMs.coerceAtLeast(firstMs)
         }
 
-        if (tokenSpans.size == cleanWords.size) {
-            return cleanWords.indices.map { i ->
-                val (s, e) = tokenSpans[i]
-                TimedWord(cleanWords[i], s, e)
+        // Exact 1:1 match OR monotone subsequence match after stripRepetitionLoops trimmed any
+        // start/mid/tail loop words (avoids proportional fallback distorting non-loop timestamps).
+        val matchedSpans: List<Pair<Long, Long>>? = when {
+            tokenSpans.size == cleanWords.size -> tokenSpans
+            rawWords.size > cleanWords.size && tokenSpans.size == rawWords.size -> {
+                matchCleanToRawSpans(cleanWords, rawWords, tokenSpans)
             }
+            else -> null
+        }
+        if (matchedSpans != null) {
+            val adjusted = matchedSpans.toMutableList()
+            // Window-start single-token pinning: if word #0 is pinned at 0..40 ms with <= 260 ms
+            // duration, does not end a sentence, and sits >= 350 ms before word #1, snap it forward.
+            if (adjusted.size >= 2 && cleanWords[0].lastOrNull() !in SENTENCE_END) {
+                val (s0, e0) = adjusted[0]
+                val (s1, _) = adjusted[1]
+                if (s0 <= windowOffsetMs + 40L && e0 - s0 <= 260L && s1 - e0 >= 350L) {
+                    val newS0 = maxOf(windowOffsetMs, s1 - (e0 - s0).coerceIn(120L, 240L))
+                    if (newS0 > s0 && s1 > newS0) {
+                        adjusted[0] = newS0 to s1
+                    }
+                }
+            }
+            return WindowWordExtraction(
+                words = cleanWords.indices.map { i ->
+                    val (s, e) = adjusted[i]
+                    TimedWord(cleanWords[i], s, e)
+                },
+                usedProportionalFallback = false,
+                tokenSpanCount = tokenSpans.size,
+            )
         }
 
-        // Counts differ slightly (e.g. multi-space token, punctuation, or repetition-loop trim):
-        // map monotonically onto the exact token-span timeline by proportional word index.
+        // Counts differ (e.g. Hebrew BPE space-split stripped by JNI or repetition-loop trim):
+        // map words monotonically by cumulative character weight directly onto the non-stripped
+        // prefix of the fine-grained DTW token timeline (`tokenTimes`).
         val out = ArrayList<TimedWord>(cleanWords.size)
         val nWords = cleanWords.size
-        val nSpans = tokenSpans.size
-        for (i in 0 until nWords) {
-            val sIdx = ((i * nSpans) / nWords).coerceIn(0, nSpans - 1)
-            val eIdx = ((((i + 1) * nSpans) - 1) / nWords).coerceIn(sIdx, nSpans - 1)
-            val s = tokenSpans[sIdx].first
-            val e = tokenSpans[eIdx].second.coerceAtLeast(s)
-            out += TimedWord(cleanWords[i], s, e)
+        val effectiveToks = if (rawWords.size > cleanWords.size && tokenTimes.size >= rawWords.size) {
+            ((tokenTimes.size.toLong() * cleanWords.size) / rawWords.size).toInt().coerceIn(1, tokenTimes.size)
+        } else {
+            tokenTimes.size
         }
-        return out
+        val weights = IntArray(nWords) { cleanWords[it].length.coerceAtLeast(1) }
+        val totalWeight = weights.sum().coerceAtLeast(1)
+        var cumWeight = 0
+        for (i in 0 until nWords) {
+            val wStartFrac = cumWeight.toDouble() / totalWeight.toDouble()
+            cumWeight += weights[i]
+            val wEndFrac = cumWeight.toDouble() / totalWeight.toDouble()
+            val sIdx = (wStartFrac * effectiveToks).toInt().coerceIn(0, effectiveToks - 1)
+            val eIdx = ((wEndFrac * effectiveToks).toInt() - 1).coerceIn(sIdx, effectiveToks - 1)
+            var s = tokenTimes[sIdx].first
+            if (s <= 40L && sIdx + 1 <= eIdx && tokenTimes[sIdx + 1].first - s >= 350L) {
+                s = (tokenTimes[sIdx + 1].first - 140L).coerceAtLeast(0L)
+            }
+            val nextTokStart = if (eIdx + 1 < effectiveToks) tokenTimes[eIdx + 1].first else null
+            val rawEnd = tokenTimes[eIdx].second.coerceAtLeast(s + 80L)
+            val e = if (nextTokStart != null && nextTokStart > s + 40L) {
+                minOf(rawEnd, nextTokStart)
+            } else {
+                rawEnd
+            }
+            out += TimedWord(cleanWords[i], windowOffsetMs + s, windowOffsetMs + e.coerceAtLeast(s + 40L))
+        }
+        return WindowWordExtraction(words = out, usedProportionalFallback = true, tokenSpanCount = tokenSpans.size)
+    }
+
+    private fun matchCleanToRawSpans(
+        cleanWords: List<String>,
+        rawWords: List<String>,
+        rawSpans: List<Pair<Long, Long>>,
+    ): List<Pair<Long, Long>>? {
+        val result = ArrayList<Pair<Long, Long>>(cleanWords.size)
+        var rIdx = 0
+        for (cw in cleanWords) {
+            while (rIdx < rawWords.size && rawWords[rIdx] != cw) {
+                rIdx++
+            }
+            if (rIdx >= rawWords.size) return null
+            result += rawSpans[rIdx]
+            rIdx++
+        }
+        return result
     }
 
     fun toSegments(
@@ -187,6 +368,530 @@ object SherpaTokenSegmenter {
         val words = alignWordsToTokenTimestamps(cleanFull, tokens, timestampsSec, durationsSec, windowOffsetMs = 0L)
         if (words.isEmpty()) return listOf(TranscriptSegment(cleanFull, 0L, 0L))
 
+        return groupUntaggedWords(words, maxSegmentMs, pauseSplitMs)
+    }
+
+    /**
+     * Acoustic silence-drift correction for Whisper DTW single-token words (`dur <= 255 ms`) that
+     * cross-attention pinned at the start of an inter-turn silence gap (`0 ms` after the previous
+     * speaker) while the actual spoken energy sits right before the next word (or as a speech
+     * island inside the gap). Unlike punctuation-gated snapping, this works on 100% unpunctuated
+     * informal speech in any language and runs BEFORE ASR-phrase diarization refinement so phrase
+     * boundaries are not poisoned by drifted words.
+     */
+    fun snapAcousticSilenceDriftedWords(
+        words: List<TimedWord>,
+        samples: FloatArray,
+        sampleRate: Int = PcmResampler.TARGET_SAMPLE_RATE,
+    ): List<TimedWord> {
+        if (words.size < 2 || samples.isEmpty() || sampleRate <= 0) return words
+        val out = words.toMutableList()
+
+        fun rmsDb(startMs: Long, endMs: Long): Double {
+            val i0 = ((startMs * sampleRate) / 1000L).toInt().coerceIn(0, samples.size)
+            val i1 = ((endMs * sampleRate) / 1000L).toInt().coerceIn(i0, samples.size)
+            if (i1 <= i0) return -96.0
+            var sq = 0.0
+            var n = 0
+            var idx = i0
+            while (idx < i1) {
+                val v = samples[idx].toDouble()
+                sq += v * v
+                n++
+                idx += 2
+            }
+            val rms = kotlin.math.sqrt(sq / n.coerceAtLeast(1))
+            return 20.0 * kotlin.math.log10(rms.coerceAtLeast(1e-5))
+        }
+
+        // Right-to-left pass so adjacent drifted single-token words chain cleanly forward.
+        for (i in out.lastIndex - 1 downTo 0) {
+            val w = out[i]
+            val endsSentence = w.text.lastOrNull() in SENTENCE_END
+            val dur = w.endMs - w.startMs
+            if (dur !in 1L..255L) continue
+            val nextStart = out[i + 1].startMs
+            val gapAfter = nextStart - w.endMs
+            if (gapAfter < 220L) continue
+
+            val wDb = rmsDb(w.startMs, w.endMs)
+            val lateDb = rmsDb(w.startMs + dur / 2L, w.endMs)
+            val preStart = maxOf(w.endMs, nextStart - 250L)
+            val preNextDb = rmsDb(preStart, nextStart)
+
+            // Case A: Non-sentence-ending word's trailing half plunged into silence while loud
+            // speech onset sits immediately before words[i + 1]. Trim leading dead silence so the
+            // snapped word lands right on true acoustic speech onset.
+            if (!endsSentence && preNextDb >= lateDb + 8.0 && preNextDb >= -48.0) {
+                var newStart = maxOf(w.endMs, nextStart - dur)
+                val onsetFloorDb = preNextDb - 18.0
+                val maxTrimStart = nextStart - 60L
+                while (newStart + 20L <= maxTrimStart && rmsDb(newStart, newStart + 20L) < onsetFloorDb) {
+                    newStart += 20L
+                }
+                if (newStart > w.startMs && nextStart > newStart) {
+                    out[i] = w.copy(startMs = newStart, endMs = nextStart)
+                }
+                continue
+            }
+
+            // Case B: Word sits in dead silence (<= -52 dBFS) while a clear speech island sits
+            // inside the gap [w.endMs + 40ms .. nextStart - 100ms]. Runs BOTH for non-sentence
+            // words AND for standalone 1-word replies ending in '.?!' (e.g. "כן." after Speaker A's
+            // '?' pinned at 1 ms onto Speaker A's tail in -75 dB silence while Speaker B spoke
+            // inside the gap), preventing A -> B -> A 3-turn merges!
+            val prevEndedSentenceOrPause = i == 0 ||
+                out[i - 1].text.lastOrNull() in SENTENCE_END ||
+                (w.startMs - out[i - 1].endMs) >= 200L
+            if (wDb <= -52.0 && gapAfter >= 300L && (!endsSentence || prevEndedSentenceOrPause)) {
+                var bestDb = -96.0
+                var bestStart = -1L
+                var tMs = w.endMs + 40L
+                val scanLimit = nextStart - 100L
+                while (tMs <= scanLimit) {
+                    val winEnd = minOf(nextStart, tMs + 120L)
+                    val d = rmsDb(tMs, winEnd)
+                    if (d > bestDb) {
+                        bestDb = d
+                        bestStart = tMs
+                    }
+                    tMs += 40L
+                }
+                if (bestStart > w.startMs && bestDb >= wDb + 15.0 && bestDb >= -42.0) {
+                    // Snap onto the start of the speech island (walk slightly back up to 80 ms if active).
+                    var islandStart = bestStart
+                    val islandFloor = bestDb - 14.0
+                    val minIsland = maxOf(w.endMs + 20L, bestStart - 80L)
+                    while (islandStart - 20L >= minIsland && rmsDb(islandStart - 20L, islandStart) >= islandFloor) {
+                        islandStart -= 20L
+                    }
+                    val newEnd = minOf(nextStart, islandStart + dur)
+                    if (newEnd > islandStart) {
+                        out[i] = w.copy(startMs = islandStart, endMs = newEnd)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Inserts a clean localized placeholder (`[לא ברור]` for Hebrew, `[unintelligible]` otherwise)
+     * ONLY for speech windows where greedy Whisper entered an unrecoverable loop (`>= 4 s` with 0
+     * surviving words even after split-half retry). Attaches the dominant diarized speaker covering
+     * the span when available, never duplicating spans that already contain decoded segments.
+     */
+    fun insertUnintelligibleMarkers(
+        segments: List<TranscriptSegment>,
+        unintelligibleSpans: List<Pair<Long, Long>>,
+        diarizationTurns: List<DiarizationTurn>,
+        languageCode: String?,
+    ): List<TranscriptSegment> {
+        if (unintelligibleSpans.isEmpty()) return segments
+        val isHebrew = languageCode.equals("he", ignoreCase = true) ||
+            languageCode.equals("iw", ignoreCase = true) ||
+            segments.any { seg -> seg.text.any { ch -> ch in '\u0590'..'\u05FF' } }
+        val marker = if (isHebrew) "[לא ברור]" else "[unintelligible]"
+        val extras = ArrayList<TranscriptSegment>()
+        for ((s, e) in unintelligibleSpans) {
+            if (e <= s) continue
+            val alreadyCovered = segments.any { seg ->
+                val ov = minOf(seg.endMs, e) - maxOf(seg.startMs, s)
+                ov >= 800L
+            }
+            if (alreadyCovered) continue
+            val bestSpk = diarizationTurns
+                .groupBy { it.speaker }
+                .mapValues { (_, ts) -> ts.sumOf { (minOf(it.endMs, e) - maxOf(it.startMs, s)).coerceAtLeast(0L) } }
+                .maxByOrNull { it.value }
+                ?.takeIf { it.value >= 400L }
+                ?.key
+            extras += TranscriptSegment(text = marker, startMs = s, endMs = e, speaker = bestSpk)
+        }
+        return if (extras.isEmpty()) segments else (segments + extras).sortedBy { it.startMs }
+    }
+
+    /**
+     * Global full-call Viterbi (HMM) word-speaker alignment over the complete call's [TimedWord]
+     * timeline. Models acoustic turn-edge uncertainty (±350 ms clock jitter between neural
+     * diarization and Whisper DTW), pause/punctuation-weighted switch penalties, and short Hebrew/
+     * English standalone backchannel preservation, eliminating window-seam blindness and ad-hoc
+     * greedy boundary snapping.
+     */
+    fun alignGlobalWordsToSegments(
+        words: List<TimedWord>,
+        diarizationTurns: List<DiarizationTurn>,
+        overlapTurns: List<DiarizationTurn> = diarizationTurns,
+        maxSegmentMs: Long = 8_000L,
+        pauseSplitMs: Long = 1_200L,
+    ): GlobalAlignmentResult {
+        if (words.isEmpty()) return GlobalAlignmentResult(emptyList(), viterbiSwitches = 0)
+        val sortedTurns = diarizationTurns.filter { it.endMs > it.startMs }.sortedBy { it.startMs }
+        if (sortedTurns.isEmpty()) {
+            return GlobalAlignmentResult(groupUntaggedWords(words, maxSegmentMs, pauseSplitMs), viterbiSwitches = 0)
+        }
+        val sortedOverlapTurns = overlapTurns.filter { it.endMs > it.startMs }.sortedBy { it.startMs }
+
+        // Global speaker map ordered by first appearance across the entire call.
+        val speakerMap = LinkedHashMap<Int, Int>()
+        for (t in sortedTurns) {
+            speakerMap.getOrPut(t.speaker) { speakerMap.size }
+        }
+        val numSpeakers = speakerMap.size
+        val mappedTurns = sortedTurns.map { t -> t.copy(speaker = speakerMap.getValue(t.speaker)) }
+        val mappedOverlapTurns = sortedOverlapTurns.mapNotNull { t ->
+            speakerMap[t.speaker]?.let { mapped -> t.copy(speaker = mapped) }
+        }
+
+        // Snap Whisper DTW silence-drifted onset words forward onto the true speech turn onset:
+        // Whisper cross-attention DTW often pins a short 1-token sentence-initial word right after
+        // the previous sentence's punctuation (inside dead silence, 350–2000 ms before the speaker
+        // actually begins). When a word has <25% overlap with any diarization turn, follows a
+        // completed sentence ('.?!'), does not itself end a sentence, and sits >=250 ms before the
+        // next word inside a subsequent turn, move it to the actual turn onset before Viterbi.
+        val aligned = snapSilenceDriftedOnsetWords(words, mappedTurns).map { it.copy(speaker = 0) }
+        var switches = 0
+
+        if (numSpeakers == 1) {
+            for (w in aligned) w.speaker = 0
+        } else {
+            val n = aligned.size
+            val dp = Array(n) { DoubleArray(numSpeakers) }
+            val back = Array(n) { IntArray(numSpeakers) }
+
+            // Precompute emission scores E(w_i, s) with turn-edge uncertainty modeling.
+            val emissions = Array(n) { i ->
+                val postSentence = i == 0 || aligned[i - 1].text.lastOrNull() in SENTENCE_END
+                computeWordEmissions(aligned[i], mappedTurns, numSpeakers, postSentence = postSentence)
+            }
+
+            for (s in 0 until numSpeakers) {
+                dp[0][s] = emissions[0][s]
+            }
+
+            for (i in 1 until n) {
+                val switchPenalty = computeSwitchPenalty(aligned, i)
+                for (cur in 0 until numSpeakers) {
+                    var bestPrev = 0
+                    var bestScore = Double.NEGATIVE_INFINITY
+                    for (prev in 0 until numSpeakers) {
+                        val trans = if (prev == cur) 0.0 else -switchPenalty
+                        val score = dp[i - 1][prev] + trans + emissions[i][cur]
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestPrev = prev
+                        }
+                    }
+                    dp[i][cur] = bestScore
+                    back[i][cur] = bestPrev
+                }
+            }
+
+            var bestLast = 0
+            for (s in 1 until numSpeakers) {
+                if (dp[n - 1][s] > dp[n - 1][bestLast]) bestLast = s
+            }
+            aligned[n - 1].speaker = bestLast
+            for (i in n - 2 downTo 0) {
+                aligned[i].speaker = back[i + 1][aligned[i + 1].speaker]
+            }
+            for (i in 1 until n) {
+                if (aligned[i].speaker != aligned[i - 1].speaker) switches++
+            }
+        }
+
+        // Group consecutive same-speaker words into clean bubbles and annotate simultaneous overlaps.
+        val segments = ArrayList<TranscriptSegment>()
+        val segText = StringBuilder()
+        var segStart = aligned[0].startMs
+        var segEnd = aligned[0].endMs
+        var segSpeaker = aligned[0].speaker
+
+        fun flushSeg() {
+            val t = segText.toString().replace(Regex("""\s+"""), " ").trim()
+            if (t.isNotEmpty()) {
+                val finalEnd = segEnd.coerceAtLeast(segStart)
+                segments += TranscriptSegment(
+                    text = t,
+                    startMs = segStart,
+                    endMs = finalEnd,
+                    speaker = segSpeaker,
+                    overlapSpeakers = findTrueSimultaneousOverlaps(segStart, finalEnd, segSpeaker, mappedOverlapTurns),
+                )
+            }
+            segText.clear()
+        }
+
+        for (i in aligned.indices) {
+            val w = aligned[i]
+            val speakerChanged = segText.isNotEmpty() && w.speaker != segSpeaker
+            val longPause = segText.isNotEmpty() && (w.startMs - segEnd >= pauseSplitMs)
+            val hitDuration = segText.isNotEmpty() && (w.startMs - segStart >= maxSegmentMs)
+            if (speakerChanged || longPause || hitDuration) {
+                flushSeg()
+                segStart = maxOf(w.startMs, segments.lastOrNull()?.endMs ?: 0L).coerceAtMost(w.endMs.coerceAtLeast(w.startMs))
+                segEnd = segStart
+                segSpeaker = w.speaker
+            }
+            if (segText.isNotEmpty()) segText.append(' ')
+            segText.append(w.text)
+            segEnd = maxOf(segEnd, w.endMs)
+            if (w.text.lastOrNull() in SENTENCE_END) {
+                flushSeg()
+                if (i + 1 < aligned.size) {
+                    segStart = maxOf(aligned[i + 1].startMs, segments.lastOrNull()?.endMs ?: 0L)
+                        .coerceAtMost(aligned[i + 1].endMs.coerceAtLeast(aligned[i + 1].startMs))
+                    segEnd = segStart
+                    segSpeaker = aligned[i + 1].speaker
+                }
+            }
+        }
+        flushSeg()
+        return GlobalAlignmentResult(segments = segments, viterbiSwitches = switches)
+    }
+
+    private fun snapSilenceDriftedOnsetWords(
+        words: List<TimedWord>,
+        mappedTurns: List<DiarizationTurn>,
+    ): List<TimedWord> {
+        if (words.size < 2 || mappedTurns.isEmpty()) return words
+        val out = words.toMutableList()
+        var i = 0
+        while (i < out.size - 1) {
+            val prevEndedSentence = i == 0 || out[i - 1].text.lastOrNull() in SENTENCE_END
+            if (!prevEndedSentence) {
+                i++
+                continue
+            }
+            // Detect a 1-word OR 2-word sentence-initial cluster drifted into an inter-turn gap
+            // (neither word ends a sentence, and the cluster ends >= 250 ms before the anchor word).
+            var clusterEndIdx = -1
+            for (k in 0..1) {
+                val idx = i + k
+                if (idx >= out.size - 1) break
+                val wk = out[idx]
+                if (wk.text.lastOrNull() in SENTENCE_END) break
+                val wkEnd = wk.endMs.coerceAtLeast(wk.startMs + 40L)
+                val next = out[idx + 1]
+                val gapToNext = next.startMs - wkEnd
+                if (gapToNext >= 250L) {
+                    clusterEndIdx = idx
+                    break
+                }
+                // Only chain a 2nd word if the first word is short (<= 300 ms) and tight (< 120 ms gap).
+                if (wkEnd - wk.startMs > 300L || gapToNext > 120L) break
+            }
+            if (clusterEndIdx < 0) {
+                i++
+                continue
+            }
+
+            val anchor = out[clusterEndIdx + 1]
+            val cStart = out[i].startMs
+            val cEnd = out[clusterEndIdx].endMs.coerceAtLeast(cStart + 40L)
+            val cDur = (cEnd - cStart).coerceAtLeast(40L)
+            val gapToAnchor = anchor.startMs - cEnd
+
+            // Verify cluster sits in acoustic silence (< 25% turn overlap), OR for a short single-token
+            // word (<= 260 ms, gap >= 320 ms) only brushes the final <= 200 ms hangover tail of an ending turn.
+            var cOverlap = 0L
+            var onlyEndingTailHangover = true
+            for (t in mappedTurns) {
+                if (t.endMs <= cStart || t.startMs >= cEnd) continue
+                val ov = (minOf(cEnd, t.endMs) - maxOf(cStart, t.startMs)).coerceAtLeast(0L)
+                cOverlap += ov
+                val tailFromStart = t.endMs - cStart
+                if (tailFromStart > 200L || t.endMs > anchor.startMs - 200L) {
+                    onlyEndingTailHangover = false
+                }
+            }
+            val isSilenceOrHangover = (cOverlap * 4L < cDur) ||
+                (clusterEndIdx == i && cDur <= 260L && gapToAnchor >= 320L && onlyEndingTailHangover)
+            if (!isSilenceOrHangover) {
+                i++
+                continue
+            }
+
+            // Find the diarization turn starting after the drifted cluster that contains `anchor`.
+            val anchorEnd = anchor.endMs.coerceAtLeast(anchor.startMs + 40L)
+            val targetTurn = mappedTurns.firstOrNull { t ->
+                t.startMs >= cStart + 150L &&
+                    t.startMs <= anchorEnd &&
+                    t.endMs > anchor.startMs - 150L
+            }
+            if (targetTurn == null) {
+                i++
+                continue
+            }
+
+            val clusterCount = clusterEndIdx - i + 1
+            val totalSnapDur = (cDur.coerceIn(120L, 320L * clusterCount))
+            val snappedClusterEnd = maxOf(targetTurn.startMs + 80L * clusterCount, anchor.startMs)
+            val snappedClusterStart = maxOf(targetTurn.startMs, anchor.startMs - totalSnapDur)
+                .coerceAtMost((snappedClusterEnd - 40L * clusterCount).coerceAtLeast(targetTurn.startMs))
+            if (snappedClusterStart > cStart && snappedClusterEnd > snappedClusterStart) {
+                val perWordDur = ((snappedClusterEnd - snappedClusterStart) / clusterCount).coerceAtLeast(40L)
+                for (k in 0 until clusterCount) {
+                    val ws = snappedClusterStart + k * perWordDur
+                    val we = if (k == clusterCount - 1) snappedClusterEnd else minOf(snappedClusterEnd, ws + perWordDur)
+                    out[i + k] = out[i + k].copy(startMs = ws, endMs = we)
+                }
+                i = clusterEndIdx + 1
+            } else {
+                i++
+            }
+        }
+        return out
+    }
+
+    private fun computeWordEmissions(
+        word: TimedWord,
+        mappedTurns: List<DiarizationTurn>,
+        numSpeakers: Int,
+        postSentence: Boolean = false,
+    ): DoubleArray {
+        val wStart = word.startMs
+        val wEnd = word.endMs.coerceAtLeast(wStart + 40L)
+        val wDur = (wEnd - wStart).toDouble()
+        val mid = (wStart + wEnd) / 2L
+
+        val overlapMs = LongArray(numSpeakers)
+        val confWeightedOverlap = DoubleArray(numSpeakers)
+        val maxInteriorMs = LongArray(numSpeakers)
+        var totalOverlap = 0L
+
+        // Track nearest turn distance (and separate backward vs forward distance for silence gaps).
+        val minDistToSpeaker = LongArray(numSpeakers) { Long.MAX_VALUE }
+        val minEffSilenceDist = LongArray(numSpeakers) { Long.MAX_VALUE }
+
+        for (t in mappedTurns) {
+            val sp = t.speaker
+            val dist = when {
+                mid < t.startMs -> t.startMs - mid
+                mid > t.endMs -> mid - t.endMs
+                else -> 0L
+            }
+            if (dist < minDistToSpeaker[sp]) minDistToSpeaker[sp] = dist
+            // After a completed sentence ('.?!'), Whisper DTW silence-drift pulls words backward into
+            // the start of the gap; down-weight backward distance (2x) relative to forward onset.
+            val effSilenceDist = if (postSentence && mid > t.endMs) dist * 2L else dist
+            if (effSilenceDist < minEffSilenceDist[sp]) minEffSilenceDist[sp] = effSilenceDist
+
+            if (t.endMs <= wStart || t.startMs >= wEnd) continue
+            val ov = minOf(wEnd, t.endMs) - maxOf(wStart, t.startMs)
+            if (ov > 0L) {
+                overlapMs[sp] += ov
+                confWeightedOverlap[sp] += ov.toDouble() * t.confidence.coerceIn(0.35f, 1.0f).toDouble()
+                totalOverlap += ov
+                if (mid in t.startMs..t.endMs) {
+                    val interior = minOf(mid - t.startMs, t.endMs - mid)
+                    if (interior > maxInteriorMs[sp]) maxInteriorMs[sp] = interior
+                }
+            }
+        }
+
+        val scores = DoubleArray(numSpeakers)
+        if (totalOverlap > 0L) {
+            // Find dominant overlapping speaker to see how close an *opposing* speaker turn is.
+            var domSp = 0
+            for (s in 1 until numSpeakers) {
+                if (confWeightedOverlap[s] > confWeightedOverlap[domSp]) domSp = s
+            }
+            var nearestOtherDist = Long.MAX_VALUE
+            var otherOverlap = 0L
+            for (s in 0 until numSpeakers) {
+                if (s != domSp) {
+                    if (minDistToSpeaker[s] < nearestOtherDist) nearestOtherDist = minDistToSpeaker[s]
+                    otherOverlap += overlapMs[s]
+                }
+            }
+            // Scale certainty smoothly near speaker handoffs, keeping floor = 0.50 (ΔE = 2.00):
+            // high enough that tight 1-word turns (switch_in + switch_out = 1.10) survive Viterbi,
+            // yet below fluent mid-sentence penalties (2.45–2.75) so ±300 ms edge jitter still snaps
+            // cleanly to sentence boundaries.
+            val edgeCertainty = if (nearestOtherDist >= 480L) {
+                1.0
+            } else {
+                (nearestOtherDist.toDouble() / 480.0).coerceIn(0.50, 1.0)
+            }
+
+            for (s in 0 until numSpeakers) {
+                val frac = (overlapMs[s].toDouble() / wDur).coerceIn(0.0, 1.0)
+                val interiorBonus = 0.04 * (maxInteriorMs[s].toDouble() / 300.0).coerceIn(0.0, 1.0)
+                scores[s] = (3.2 * edgeCertainty * frac) - (0.8 * edgeCertainty * (1.0 - frac)) + interiorBonus
+            }
+        } else {
+            // Word falls in a short gap between turns: smooth exponential decay toward nearest turn
+            // (with 2x backward penalty after completed sentences to counter Whisper DTW early drift).
+            for (s in 0 until numSpeakers) {
+                val d = minEffSilenceDist[s]
+                val decay = if (d == Long.MAX_VALUE) 0.0 else kotlin.math.exp(-d.toDouble() / 500.0)
+                scores[s] = 2.0 * decay - 0.8
+            }
+        }
+        return scores
+    }
+
+    private fun computeSwitchPenalty(words: List<TimedWord>, idx: Int): Double {
+        val left = words[idx - 1]
+        val right = words[idx]
+        val gapMs = (right.startMs - left.endMs).coerceAtLeast(0L)
+        val gapBeforeLeft = if (idx >= 2) {
+            (left.startMs - words[idx - 2].endMs).coerceAtLeast(0L)
+        } else {
+            1_000L
+        }
+        val gapAfterRight = if (idx + 1 < words.size) {
+            (words[idx + 1].startMs - right.endMs).coerceAtLeast(0L)
+        } else {
+            1_000L
+        }
+        val leftEndChar = left.text.lastOrNull()
+        val rightEndChar = right.text.lastOrNull()
+        val rightNorm = right.text.trim('.', ',', '?', '!', ':', ';', '"', '\'', '(', ')', '-', '–', '—').lowercase()
+        val leftNorm = left.text.trim('.', ',', '?', '!', ':', ';', '"', '\'', '(', ')', '-', '–', '—').lowercase()
+
+        // Bidirectional standalone backchannel check: a pause on EITHER side (or sentence punctuation)
+        // allows switching both into and out of a short conversational reply cleanly.
+        val rightIsStandaloneBackchannel =
+            rightNorm in SHORT_BACKCHANNELS && (gapMs >= 140L || gapAfterRight >= 140L || rightEndChar in SENTENCE_END)
+        val leftIsStandaloneBackchannel =
+            leftNorm in SHORT_BACKCHANNELS && (gapMs >= 140L || gapBeforeLeft >= 140L || leftEndChar in SENTENCE_END)
+
+        // A word bracketed by >= 400 ms silence on BOTH sides (or at the very end after >= 400 ms)
+        // is an isolated short reply/question, not a dangling trailing word of the previous sentence.
+        val rightIsIsolatedUtterance = gapMs >= 400L && gapAfterRight >= 400L
+
+        // Cutting off the final word of an unfinished declarative sentence (e.g. "אז ניפגש | מחר.")
+        // is penalized during fluent speech (< 260 ms gap) or tight period-bleed right before the
+        // next speaker (<= 300 ms gap after '.'), NEVER on '?'/'!' or isolated utterances.
+        val cutsSentenceFinalWord =
+            leftEndChar !in SENTENCE_END &&
+                rightEndChar == '.' &&
+                !rightIsStandaloneBackchannel &&
+                !rightIsIsolatedUtterance &&
+                (gapMs < 260L || (gapAfterRight <= 300L && gapMs < 1_000L))
+
+        var penalty = when {
+            leftEndChar in SENTENCE_END && gapMs >= 80L -> 0.30
+            leftEndChar in SENTENCE_END -> 0.55
+            cutsSentenceFinalWord -> 2.45
+            gapMs >= 260L -> 0.55
+            leftEndChar in CLAUSE_END -> 1.35
+            gapMs >= 180L -> 1.85
+            else -> 2.75
+        }
+        if (rightIsStandaloneBackchannel || leftIsStandaloneBackchannel) {
+            penalty = minOf(penalty, 0.70)
+        }
+        return penalty
+    }
+
+    private fun groupUntaggedWords(
+        words: List<TimedWord>,
+        maxSegmentMs: Long,
+        pauseSplitMs: Long,
+    ): List<TranscriptSegment> {
         val segments = ArrayList<TranscriptSegment>()
         val sb = StringBuilder()
         var segStart = words[0].startMs
@@ -217,15 +922,13 @@ object SherpaTokenSegmenter {
             }
         }
         flush()
-        return segments.ifEmpty { listOf(TranscriptSegment(cleanFull, 0L, 0L)) }
+        return segments
     }
 
     /**
      * Word-level speaker alignment for token-timestamped ASR outputs (e.g. cross-attention DTW
-     * Whisper or Parakeet TDT). Aligns clean words from [fullText] onto exact token timestamps,
-     * tags each word with the active [DiarizationTurn] at its midpoint, applies 1-word mid-sentence
-     * hysteresis so boundary jitter never splits a phrase, and groups consecutive same-speaker
-     * words into clean bubbles.
+     * Whisper or Parakeet TDT). Delegates to the unified [alignGlobalWordsToSegments] Viterbi HMM
+     * decoder.
      */
     fun toSpeakerAttributedSegments(
         fullText: String,
@@ -249,239 +952,120 @@ object SherpaTokenSegmenter {
             return DiarizationTurnMerger.assignSpeakersToSegments(base, diarizationTurns)
         }
 
-        // Step 1: Align clean words from fullText onto exact [startMs, endMs] token timestamps.
-        val words = alignWordsToTokenTimestamps(cleanFull, tokens, timestampsSec, durationsSec, windowOffsetMs)
-        if (words.isEmpty()) {
+        val extraction = extractWindowWords(cleanFull, tokens, timestampsSec, durationsSec, windowOffsetMs)
+        if (extraction.words.isEmpty()) {
             val base = listOf(TranscriptSegment(cleanFull, windowOffsetMs, windowOffsetMs))
             return DiarizationTurnMerger.assignSpeakersToSegments(base, diarizationTurns)
         }
+        return alignGlobalWordsToSegments(
+            words = extraction.words,
+            diarizationTurns = diarizationTurns,
+            overlapTurns = diarizationTurns,
+            maxSegmentMs = maxSegmentMs,
+            pauseSplitMs = pauseSplitMs,
+        ).segments
+    }
 
-        // Step 2: Assign speaker to each word via overlap-weighted diarization turns (never firstOrNull,
-        // which biased toward the earlier speaker whenever adjacent turns touch or overlap slightly).
-        // Build speakerMap from global sortedTurns order (NOT per-window word order!) so speaker IDs
-        // never flip between Window 1 and Window 2 when a different speaker starts the next window.
-        val sortedTurns = diarizationTurns.filter { it.endMs > it.startMs }.sortedBy { it.startMs }
-        val speakerMap = LinkedHashMap<Int, Int>()
-        for (t in sortedTurns) {
-            speakerMap.getOrPut(t.speaker) { speakerMap.size }
+    /**
+     * Returns speakers who genuinely talked **simultaneously** with [primarySpeaker] inside
+     * `[startMs, endMs]` for at least [minSimultaneousMs] (true powerset crosstalk), never
+     * flagging sequential adjacent turns as overlap.
+     */
+    fun findTrueSimultaneousOverlaps(
+        startMs: Long,
+        endMs: Long,
+        primarySpeaker: Int,
+        overlapTurns: List<DiarizationTurn>,
+        minSimultaneousMs: Long = 350L,
+    ): List<Int> {
+        if (overlapTurns.isEmpty()) return emptyList()
+        val safeEnd = endMs.coerceAtLeast(startMs + 1L)
+        val sorted = overlapTurns.filter { it.endMs > it.startMs }.sortedBy { it.startMs }
+        val primaryTurns = sorted.filter {
+            it.speaker == primarySpeaker && it.endMs > startMs && it.startMs < safeEnd
         }
-        for (w in words) {
-            val wStart = w.startMs
-            val wEnd = w.endMs.coerceAtLeast(wStart + 40L)
-            val mid = (wStart + wEnd) / 2L
-            val overlapByRaw = HashMap<Int, Long>()
-            for (t in sortedTurns) {
-                if (t.endMs <= wStart) continue
-                if (t.startMs >= wEnd) break
-                val ov = minOf(wEnd, t.endMs) - maxOf(wStart, t.startMs)
-                if (ov > 0L) {
-                    overlapByRaw[t.speaker] = (overlapByRaw[t.speaker] ?: 0L) + ov
-                }
-            }
-            val rawSp = if (overlapByRaw.isNotEmpty()) {
-                overlapByRaw.maxByOrNull { (sp, dur) ->
-                    // Tie-break equal overlap by turn whose interior is closer to word midpoint.
-                    val interiorBonus = sortedTurns
-                        .filter { it.speaker == sp && mid in it.startMs..it.endMs }
-                        .maxOfOrNull { minOf(mid - it.startMs, it.endMs - mid) }
-                        ?: 0L
-                    dur * 1_000L + interiorBonus.coerceAtMost(999L)
-                }?.key ?: 0
-            } else {
-                sortedTurns.minByOrNull { t ->
-                    when {
-                        mid < t.startMs -> t.startMs - mid
-                        mid > t.endMs -> mid - t.endMs
-                        else -> 0L
-                    }
-                }?.speaker ?: 0
-            }
-            w.speaker = speakerMap.getOrPut(rawSp) { speakerMap.size }
-        }
-
-        // Step 3: 1-word mid-sentence hysteresis (avoid a single boundary word flipping speakers).
-        for (i in 1 until words.size - 1) {
-            val prev = words[i - 1]
-            val cur = words[i]
-            val next = words[i + 1]
-            if (prev.speaker == next.speaker && cur.speaker != prev.speaker) {
-                val prevEndedSentence = prev.text.lastOrNull() in SENTENCE_END
-                val curEndedSentence = cur.text.lastOrNull() in SENTENCE_END
-                val gapBefore = cur.startMs - prev.endMs
-                val gapAfter = next.startMs - cur.endMs
-                if (!prevEndedSentence && !curEndedSentence && gapBefore < 350L && gapAfter < 350L) {
-                    cur.speaker = prev.speaker
+        if (primaryTurns.isEmpty()) return emptyList()
+        val maxContiguousOv = HashMap<Int, Long>()
+        for (other in sorted) {
+            if (other.endMs <= startMs) continue
+            if (other.startMs >= safeEnd) break
+            if (other.speaker == primarySpeaker) continue
+            val oStart = maxOf(startMs, other.startMs)
+            val oEnd = minOf(safeEnd, other.endMs)
+            if (oEnd <= oStart) continue
+            for (p in primaryTurns) {
+                val simOv = minOf(oEnd, p.endMs) - maxOf(oStart, p.startMs)
+                if (simOv > 0L) {
+                    val prevBest = maxContiguousOv[other.speaker] ?: 0L
+                    if (simOv > prevBest) maxContiguousOv[other.speaker] = simOv
                 }
             }
         }
+        return maxContiguousOv.entries
+            .filter { it.value >= minSimultaneousMs }
+            .sortedByDescending { it.value }
+            .map { it.key }
+    }
 
-        // Step 3.5: Snap speaker transitions to nearby sentence/clause/pause boundaries (within
-        // +/- 2 words and +/- 700 ms) to absorb Whisper DTW + diarization edge jitter so neither
-        // the start nor the end of an adjacent speaker's sentence bleeds into the other speaker.
-        snapSpeakerTransitionsToBoundaries(words)
-
-        // Step 4: Group consecutive same-speaker words into clean sentence/phrase segments,
-        // and detect simultaneous overlapping speakers from powerset diarization turns.
+    /**
+     * Groups [TimedWord]s decoded from a single speaker-attributed turn window into sentence/pause
+     * [TranscriptSegment]s (for accurate tap-to-seek and Smart Search) while clamping timestamps
+     * inside `[turnStartMs, turnEndMs]` and annotating true simultaneous crosstalk from [overlapTurns].
+     */
+    fun groupTurnWordsToSegments(
+        words: List<TimedWord>,
+        speaker: Int,
+        turnStartMs: Long,
+        turnEndMs: Long,
+        overlapTurns: List<DiarizationTurn> = emptyList(),
+        maxSegmentMs: Long = 8_000L,
+        pauseSplitMs: Long = 1_400L,
+    ): List<TranscriptSegment> {
+        if (words.isEmpty()) return emptyList()
+        val safeTurnEnd = turnEndMs.coerceAtLeast(turnStartMs)
+        val clamped = words.map { w ->
+            val s = w.startMs.coerceIn(turnStartMs, safeTurnEnd)
+            val e = w.endMs.coerceIn(s, safeTurnEnd)
+            w.copy(startMs = s, endMs = e, speaker = speaker)
+        }
         val segments = ArrayList<TranscriptSegment>()
-        val segText = StringBuilder()
-        var segStart = words[0].startMs
-        var segEnd = words[0].endMs
-        var segSpeaker = words[0].speaker
+        val sb = StringBuilder()
+        var segStart = clamped[0].startMs
+        var segEnd = clamped[0].endMs
 
-        fun findOverlapSpeakers(startMs: Long, endMs: Long, primarySpeaker: Int): List<Int> {
-            val safeEnd = endMs.coerceAtLeast(startMs + 1L)
-            val overlapDur = HashMap<Int, Long>()
-            for (t in sortedTurns) {
-                if (t.endMs <= startMs) continue
-                if (t.startMs >= safeEnd) break
-                val mapped = speakerMap[t.speaker] ?: continue
-                if (mapped == primarySpeaker) continue
-                val ov = minOf(safeEnd, t.endMs) - maxOf(startMs, t.startMs)
-                if (ov > 0L) {
-                    overlapDur[mapped] = (overlapDur[mapped] ?: 0L) + ov
-                }
-            }
-            return overlapDur.entries
-                .filter { it.value >= 350L }
-                .sortedByDescending { it.value }
-                .map { it.key }
-        }
-
-        fun flushSeg() {
-            val t = segText.toString().replace(Regex("""\s+"""), " ").trim()
+        fun flush() {
+            val t = sb.toString().replace(Regex("""\s+"""), " ").trim()
             if (t.isNotEmpty()) {
                 val finalEnd = segEnd.coerceAtLeast(segStart)
                 segments += TranscriptSegment(
                     text = t,
                     startMs = segStart,
                     endMs = finalEnd,
-                    speaker = segSpeaker,
-                    overlapSpeakers = findOverlapSpeakers(segStart, finalEnd, segSpeaker),
+                    speaker = speaker,
+                    overlapSpeakers = findTrueSimultaneousOverlaps(segStart, finalEnd, speaker, overlapTurns),
                 )
             }
-            segText.clear()
+            sb.clear()
         }
 
-        for (i in words.indices) {
-            val w = words[i]
-            val speakerChanged = segText.isNotEmpty() && w.speaker != segSpeaker
-            val longPause = segText.isNotEmpty() && (w.startMs - segEnd >= pauseSplitMs)
-            val hitDuration = segText.isNotEmpty() && (w.startMs - segStart >= maxSegmentMs)
-            if (speakerChanged || longPause || hitDuration) {
-                flushSeg()
+        for (i in clamped.indices) {
+            val w = clamped[i]
+            val longPause = sb.isNotEmpty() && (w.startMs - segEnd >= pauseSplitMs)
+            val hitDuration = sb.isNotEmpty() && (w.startMs - segStart >= maxSegmentMs)
+            if (longPause || hitDuration) {
+                flush()
                 segStart = w.startMs
-                segSpeaker = w.speaker
             }
-            if (segText.isNotEmpty()) segText.append(' ')
-            segText.append(w.text)
+            if (sb.isNotEmpty()) sb.append(' ')
+            sb.append(w.text)
             segEnd = w.endMs
             if (w.text.lastOrNull() in SENTENCE_END) {
-                flushSeg()
-                if (i + 1 < words.size) {
-                    segStart = words[i + 1].startMs
-                    segSpeaker = words[i + 1].speaker
-                }
+                flush()
+                if (i + 1 < clamped.size) segStart = clamped[i + 1].startMs
             }
         }
-        flushSeg()
+        flush()
         return segments
-    }
-
-    /**
-     * Adjusts each speaker-change boundary `k` (between `words[k - 1]` and `words[k]`) by at most
-     * ±2 words (and ±700 ms) onto a much stronger natural boundary (sentence end `.?!`, clause
-     * punctuation `,;:`, or an inter-word pause `>= 180 ms`), without crossing adjacent transitions
-     * or collapsing an entire turn. Fixes boundary word bleeding in both directions when two
-     * speakers talk closely back-to-back.
-     */
-    private fun snapSpeakerTransitionsToBoundaries(words: List<TimedWord>) {
-        if (words.size < 3) return
-        val maxShiftWords = 2
-        val maxShiftMs = 700L
-
-        // Find current transition indices (where words[k - 1].speaker != words[k].speaker).
-        val transitions = ArrayList<Int>()
-        for (k in 1 until words.size) {
-            if (words[k].speaker != words[k - 1].speaker) transitions += k
-        }
-        if (transitions.isEmpty()) return
-
-        fun boundaryScore(splitIdx: Int): Double {
-            val left = words[splitIdx - 1]
-            val right = words[splitIdx]
-            val lastChar = left.text.lastOrNull()
-            var score = when {
-                lastChar in SENTENCE_END -> 100.0
-                lastChar in CLAUSE_END -> 35.0
-                else -> 0.0
-            }
-            val gapMs = (right.startMs - left.endMs).coerceAtLeast(0L)
-            if (gapMs >= 180L) {
-                score += minOf(45.0, (gapMs - 100L) / 10.0)
-            }
-            return score
-        }
-
-        // Snapshot original run boundaries so each transition stays strictly inside its own two runs.
-        for (tIdx in transitions.indices) {
-            val k = transitions[tIdx]
-            val prevRunStart = if (tIdx > 0) transitions[tIdx - 1] else 0
-            val nextRunEnd = if (tIdx + 1 < transitions.size) transitions[tIdx + 1] else words.size
-            val prevSpeaker = words[k - 1].speaker
-            val nextSpeaker = words[k].speaker
-            if (prevSpeaker == nextSpeaker) continue
-
-            // If k is already right on a sentence boundary, leave it untouched.
-            if (words[k - 1].text.lastOrNull() in SENTENCE_END) continue
-
-            val kTimeMs = words[k].startMs
-            val curScore = boundaryScore(k)
-            val lo = maxOf(prevRunStart + 1, k - maxShiftWords)
-            val hi = minOf(nextRunEnd - 1, k + maxShiftWords)
-
-            var bestIdx = k
-            var bestEffective = curScore
-            for (cand in lo..hi) {
-                if (cand == k) continue
-                val timeDelta = kotlin.math.abs(words[cand].startMs - kTimeMs)
-                if (timeDelta > maxShiftMs) continue
-                // Never jump past an intermediate sentence end between k and cand.
-                val crossesSentence = if (cand < k) {
-                    (cand until k - 1).any { words[it].text.lastOrNull() in SENTENCE_END }
-                } else {
-                    (k until cand - 1).any { words[it].text.lastOrNull() in SENTENCE_END }
-                }
-                if (crossesSentence) continue
-
-                val wordPenalty = kotlin.math.abs(cand - k) * 6.0
-                val effective = boundaryScore(cand) - wordPenalty
-                if (effective > bestEffective + 15.0) {
-                    bestEffective = effective
-                    bestIdx = cand
-                }
-            }
-
-            if (bestIdx < k) {
-                // Earlier speaker bled onto the start of next speaker's sentence -> shift [bestIdx..k-1] to nextSpeaker.
-                for (i in bestIdx until k) words[i].speaker = nextSpeaker
-                transitions[tIdx] = bestIdx
-            } else if (bestIdx > k) {
-                // Next speaker stole the end of previous speaker's sentence -> shift [k..bestIdx-1] to prevSpeaker.
-                for (i in k until bestIdx) words[i].speaker = prevSpeaker
-                transitions[tIdx] = bestIdx
-            } else {
-                // Window-edge guard: if a single dangling word at the very start or end of a window
-                // was split off mid-sentence with no pause, attach it to the continuing sentence.
-                val gapAtK = (words[k].startMs - words[k - 1].endMs).coerceAtLeast(0L)
-                if (tIdx == 0 && k == 1 && nextRunEnd >= 3 && gapAtK < 250L && words[0].text.lastOrNull() !in CLAUSE_END) {
-                    words[0].speaker = nextSpeaker
-                    transitions[tIdx] = 0
-                } else if (tIdx == transitions.lastIndex && k == words.size - 1 && (k - prevRunStart) >= 2 && gapAtK < 250L) {
-                    words[k].speaker = prevSpeaker
-                    transitions[tIdx] = words.size
-                }
-            }
-        }
     }
 }
 
@@ -501,14 +1085,22 @@ object TranscriptPostProcessor {
         while (changed) {
             changed = false
             outer@ for (n in 1..6) {
-                if (words.size < n * 3) continue
+                // Legitimate conversational Hebrew often repeats 1-word goodbyes/backchannels 3x
+                // ("ביי ביי ביי", "כן כן כן", "טוב טוב טוב"), whereas true Whisper hallucination
+                // loops repeat >= 5x for unigrams and >= 4x for bigrams.
+                val minRepeats = when (n) {
+                    1 -> 5
+                    2 -> 4
+                    else -> 3
+                }
+                if (words.size < n * minRepeats) continue
                 var i = 0
-                while (i + n * 3 <= words.size) {
+                while (i + n * minRepeats <= words.size) {
                     var repeats = 1
                     while (i + (repeats + 1) * n <= words.size && slicesEqual(words, i, i + repeats * n, n)) {
                         repeats++
                     }
-                    if (repeats >= 3) {
+                    if (repeats >= minRepeats) {
                         // Keep a single occurrence of the repeated phrase and remove the hallucinated copies.
                         val removeStart = i + n
                         val removeEnd = i + repeats * n
@@ -552,6 +1144,102 @@ object TranscriptPostProcessor {
             }
         }
         return "$a $b"
+    }
+
+    /**
+     * Deduplicates leading words of [nextWords] that overlap the trailing suffix of [prevWords]
+     * when two ASR windows overlap on a long monologue — dropping exact leading [TimedWord]s
+     * **after** timestamp alignment so remaining word timestamps are never shifted backward.
+     */
+    fun deduplicateOverlapWords(
+        prevWords: List<SherpaTokenSegmenter.TimedWord>,
+        nextWords: List<SherpaTokenSegmenter.TimedWord>,
+    ): List<SherpaTokenSegmenter.TimedWord> {
+        if (prevWords.isEmpty() || nextWords.isEmpty()) return nextWords
+        val prevEndMs = prevWords.last().endMs
+
+        fun enforceSeamMonotonic(kept: List<SherpaTokenSegmenter.TimedWord>): List<SherpaTokenSegmenter.TimedWord> {
+            if (kept.isEmpty()) return emptyList()
+            // Drop any leading word whose entire span already ended well behind prevEndMs,
+            // and clamp slight DTW seam jitter so timestamps never go backward across window seams.
+            val firstIdx = kept.indexOfFirst { it.endMs > prevEndMs - 120L }
+            if (firstIdx < 0) return emptyList()
+            val trimmed = if (firstIdx > 0) kept.drop(firstIdx) else kept
+            val first = trimmed[0]
+            if (first.startMs >= prevEndMs) return trimmed
+            val clampedStart = prevEndMs.coerceAtMost(first.endMs.coerceAtLeast(prevEndMs))
+            val clampedEnd = first.endMs.coerceAtLeast(clampedStart + 40L)
+            return listOf(first.copy(startMs = clampedStart, endMs = clampedEnd)) + trimmed.drop(1)
+        }
+
+        // 1. Exact suffix-prefix match (length >= 2) first.
+        val maxOverlap = minOf(16, prevWords.size, nextWords.size)
+        for (len in maxOverlap downTo 2) {
+            var match = true
+            for (k in 0 until len) {
+                val wa = normalizeWord(prevWords[prevWords.size - len + k].text)
+                val wb = normalizeWord(nextWords[k].text)
+                if (wa.isEmpty() || wa != wb) {
+                    match = false
+                    break
+                }
+            }
+            if (match) {
+                return enforceSeamMonotonic(nextWords.drop(len))
+            }
+        }
+
+        // 2. Fuzzy tail-prefix match: Whisper often cuts the final word of window N ("אבל אני...")
+        //    or starts window N+1 1-3 words before the tail of window N. Search the last 16 words of
+        //    prevWords against the first 16 overlap-region words of nextWords for the longest >= 2-word
+        //    overlap whose matched suffix ends within 2 words of prevWords.last().
+        val prevTailStart = (prevWords.size - 16).coerceAtLeast(0)
+        val prevTail = prevWords.subList(prevTailStart, prevWords.size)
+        val nextHeadLen = minOf(16, nextWords.size)
+        var bestMatchLen = 0
+        var bestDropCount = 0
+        for (pStart in prevTail.indices) {
+            for (nStart in 0 until nextHeadLen) {
+                if (nextWords[nStart].startMs > prevEndMs + 1_200L) break
+                var k = 0
+                while (pStart + k < prevTail.size && nStart + k < nextHeadLen) {
+                    val wa = normalizeWord(prevTail[pStart + k].text)
+                    val wb = normalizeWord(nextWords[nStart + k].text)
+                    if (wa.isEmpty() || wa != wb) break
+                    k++
+                }
+                val tailRemaining = prevTail.size - (pStart + k)
+                if (k >= 2 && tailRemaining <= 2 && k > bestMatchLen) {
+                    bestMatchLen = k
+                    bestDropCount = nStart + k
+                }
+            }
+        }
+        if (bestMatchLen >= 2 && bestDropCount > 0) {
+            return enforceSeamMonotonic(nextWords.drop(bestDropCount))
+        }
+
+        // 3. Single-word suffix-prefix match ONLY if it sits right at the boundary timestamp
+        //    (prevents a common Hebrew word like "אני" at the start of a 2 s overlap from
+        //    short-circuiting and leaving 8 duplicated words behind!).
+        if (normalizeWord(prevWords.last().text).let { it.isNotEmpty() && it == normalizeWord(nextWords.first().text) } &&
+            nextWords.first().startMs >= prevEndMs - 450L
+        ) {
+            return enforceSeamMonotonic(nextWords.drop(1))
+        }
+
+        // 4. Timestamp fallback: drop leading words whose midpoint falls before prevEndMs.
+        //    When ALL words fall before prevEndMs (firstNonOverlap < 0, e.g. stub overlap window),
+        //    return emptyList() instead of duplicating the entire stub!
+        val firstNonOverlap = nextWords.indexOfFirst { w ->
+            val mid = (w.startMs + w.endMs) / 2L
+            mid >= prevEndMs - 150L
+        }
+        return when {
+            firstNonOverlap < 0 -> emptyList()
+            firstNonOverlap > 0 -> enforceSeamMonotonic(nextWords.drop(firstNonOverlap))
+            else -> enforceSeamMonotonic(nextWords)
+        }
     }
 
     private fun slicesEqual(words: List<String>, aStart: Int, bStart: Int, len: Int): Boolean {
@@ -723,25 +1411,45 @@ object VadWindowBuilder {
             val paddedStart = maxOf(0L, gStart - padMs, if (i > 0) (prevEnd + gStart) / 2L else 0L).coerceAtMost(gStart)
             val paddedEnd = minOf(totalMs, gEnd + padMs, if (i + 1 < grouped.size) (gEnd + nextStart) / 2L else totalMs).coerceAtLeast(gEnd)
 
-            if (paddedEnd - paddedStart <= maxWinMs) {
+            // Allow up to 1.0 s padding grace so ±220 ms padding never spawns tiny 20-500 ms stub windows.
+            val graceMaxMs = maxWinMs + 1_000L
+            if (paddedEnd - paddedStart <= graceMaxMs) {
                 val s0 = ((paddedStart * sampleRate) / 1000L).toInt().coerceIn(0, samples.size)
                 val s1 = ((paddedEnd * sampleRate) / 1000L).toInt().coerceIn(s0, samples.size)
                 if (s1 > s0) {
                     windows += AudioWindow(s0, s1, paddedStart, paddedEnd, speaker = null)
                 }
             } else {
-                // Unbroken monologue longer than maxWinMs: slice with gentle overlap so boundary words aren't lost.
-                val stepMs = (maxWinMs - overlapOnLongMonologueMs).coerceAtLeast(maxWinMs / 2L)
+                // Long unbroken span > maxWinMs: search for the quietest acoustic pause inside
+                // [pos + minWinMs, pos + maxWinMs] instead of blind fixed-stride mid-word slicing,
+                // absorbing tiny trailing tails <= 2.5 s into the current window.
+                val frameSamples = (sampleRate / 25).coerceAtLeast(1) // 40 ms RMS frames
                 var pos = paddedStart
                 while (pos < paddedEnd) {
-                    val end = minOf(paddedEnd, pos + maxWinMs)
+                    val remaining = paddedEnd - pos
+                    val end = if (remaining <= maxWinMs + 2_500L) {
+                        paddedEnd
+                    } else {
+                        val searchStartMs = (pos + minWinMs.coerceAtMost((maxWinMs * 3L) / 4L)).coerceAtMost(paddedEnd)
+                        val searchEndMs = (pos + maxWinMs).coerceAtMost(paddedEnd)
+                        val ss = ((searchStartMs * sampleRate) / 1000L).toInt().coerceIn(0, samples.size)
+                        val se = ((searchEndMs * sampleRate) / 1000L).toInt().coerceIn(ss, samples.size)
+                        val bestSample = if (se - ss >= frameSamples * 2) {
+                            AudioWindowSplitter.findQuietestBoundary(samples, ss, se, frameSamples)
+                        } else {
+                            se
+                        }
+                        ((bestSample.toLong() * 1000L) / sampleRate).coerceIn(pos + 2_000L, paddedEnd)
+                    }
                     val s0 = ((pos * sampleRate) / 1000L).toInt().coerceIn(0, samples.size)
                     val s1 = ((end * sampleRate) / 1000L).toInt().coerceIn(s0, samples.size)
                     if (s1 > s0) {
                         windows += AudioWindow(s0, s1, pos, end, speaker = null)
                     }
                     if (end >= paddedEnd) break
-                    pos += stepMs
+                    // Add gentle overlap on long continuous speech so cut syllables are never lost.
+                    val nextPos = (end - overlapOnLongMonologueMs).coerceAtLeast(pos + 2_000L)
+                    pos = nextPos
                 }
             }
         }
@@ -766,6 +1474,7 @@ object VadWindowBuilder {
         padMs: Long = 220L,
         overlapOnLongMonologueMs: Long = 2_000L,
         energyRmsThreshold: Float = 0.0010f,
+        longSilenceBreakMs: Long = 1_800L,
     ): List<AudioWindow> {
         if (samples.isEmpty() || sampleRate <= 0) return emptyList()
         val totalMs = (samples.size.toLong() * 1000L) / sampleRate
@@ -784,11 +1493,15 @@ object VadWindowBuilder {
             if (ce > cs) raw += cs to ce
         }
 
-        // Low-threshold 200 ms RMS scan rescues quiet voices & trailing call endings missed by both VAD & diarization.
+        // Noise-floor-adaptive 200 ms RMS scan: rescues genuinely quiet voices & trailing call
+        // endings missed by BOTH VAD and diarization WITHOUT letting room tone / comfort noise
+        // (-55..-40 dBFS) bridge across real inter-sentence pauses!
         val frameSamples = (sampleRate / 5).coerceAtLeast(1) // 200 ms
-        var runStartMs = -1L
+        val frameCount = (samples.size + frameSamples - 1) / frameSamples
+        val frameRms = DoubleArray(frameCount)
         var pos = 0
-        while (pos < samples.size) {
+        var fIdx = 0
+        while (pos < samples.size && fIdx < frameCount) {
             val end = minOf(samples.size, pos + frameSamples)
             var sumSq = 0.0
             var i = pos
@@ -799,19 +1512,53 @@ object VadWindowBuilder {
                 n++
                 i += 4
             }
-            val rms = kotlin.math.sqrt(sumSq / n.coerceAtLeast(1))
-            val fStartMs = (pos.toLong() * 1000L) / sampleRate
-            val fEndMs = (end.toLong() * 1000L) / sampleRate
-            if (rms >= energyRmsThreshold.toDouble()) {
+            frameRms[fIdx++] = kotlin.math.sqrt(sumSq / n.coerceAtLeast(1))
+            pos = end
+        }
+        val adaptiveRmsThreshold = if (fIdx >= 8) {
+            val sortedRms = frameRms.copyOf(fIdx).also { it.sort() }
+            val p15Rms = sortedRms[(fIdx * 15) / 100]
+            maxOf(energyRmsThreshold.toDouble(), p15Rms * 2.5)
+        } else {
+            energyRmsThreshold.toDouble()
+        }
+
+        // Build existing VAD U diarization coverage intervals (padded ±250 ms) so the residual
+        // energy rescue ONLY adds spans outside already-detected speech and never erases pauses.
+        val known = ArrayList<Pair<Long, Long>>(raw.size)
+        for ((s, e) in raw.sortedBy { it.first }) {
+            val ps = (s - 250L).coerceAtLeast(0L)
+            val pe = (e + 250L).coerceAtMost(totalMs)
+            val prev = known.lastOrNull()
+            if (prev != null && ps <= prev.second) {
+                known[known.lastIndex] = prev.first to maxOf(prev.second, pe)
+            } else {
+                known += ps to pe
+            }
+        }
+        fun isCoveredByKnown(startMs: Long, endMs: Long): Boolean {
+            for ((ks, ke) in known) {
+                if (ke <= startMs) continue
+                if (ks >= endMs) break
+                if (ks <= startMs && ke >= endMs) return true
+            }
+            return false
+        }
+
+        var runStartMs = -1L
+        for (k in 0 until fIdx) {
+            val fStartMs = (k.toLong() * frameSamples * 1000L) / sampleRate
+            val fEndMs = minOf(totalMs, ((k.toLong() + 1L) * frameSamples * 1000L) / sampleRate)
+            val activeUncovered = frameRms[k] >= adaptiveRmsThreshold && !isCoveredByKnown(fStartMs, fEndMs)
+            if (activeUncovered) {
                 if (runStartMs < 0L) runStartMs = fStartMs
             } else if (runStartMs >= 0L) {
-                raw += runStartMs to fStartMs
+                if (fStartMs - runStartMs >= 400L) raw += runStartMs to fStartMs
                 runStartMs = -1L
             }
-            if (end >= samples.size && runStartMs >= 0L) {
-                raw += runStartMs to fEndMs
+            if (k == fIdx - 1 && runStartMs >= 0L) {
+                if (fEndMs - runStartMs >= 400L) raw += runStartMs to fEndMs
             }
-            pos = end
         }
 
         if (raw.isEmpty()) {
@@ -842,10 +1589,220 @@ object VadWindowBuilder {
             sampleRate = sampleRate,
             minWindowSec = minWindowSec,
             maxWindowSec = maxWindowSec,
-            longSilenceBreakMs = 1_800L,
+            longSilenceBreakMs = longSilenceBreakMs,
             padMs = padMs,
             overlapOnLongMonologueMs = overlapOnLongMonologueMs,
         )
+    }
+
+    /**
+     * Builds **coverage-safe per-turn** speaker-attributed [AudioWindow]s directly from consolidated
+     * exclusive [diarizationTurns], eliminating cross-speaker word bleeding by construction:
+     *
+     * 1. Rescues any active speech spans (`>= minUncoveredSpanMs`) found by Silero VAD or the
+     *    low-threshold residual RMS scan that diarization missed (e.g., quiet call endings),
+     *    assigning each rescued span to the nearest diarization turn's speaker so zero speech is
+     *    ever dropped.
+     * 2. Merges consecutive turns by the **same speaker** across pauses `<= sameSpeakerMergeGapMs`
+     *    (capped at `maxWindowSec`) so a continuous thought stays in one STT context window.
+     * 3. Applies **midpoint-safe** `±padMs` padding so a turn window never crosses the midpoint into
+     *    the neighboring speaker's turn.
+     * 4. Splits any single-speaker monologue longer than `maxWindowSec` at the quietest pause via
+     *    [AudioWindowSplitter.splitRange] while preserving `speaker`.
+     */
+    fun buildCoverageSafeTurnWindows(
+        diarizationTurns: List<DiarizationTurn>,
+        vadSpansMs: List<Pair<Long, Long>>,
+        samples: FloatArray,
+        sampleRate: Int = PcmResampler.TARGET_SAMPLE_RATE,
+        maxWindowSec: Int = 15,
+        sameSpeakerMergeGapMs: Long = 1_400L,
+        padMs: Long = 120L,
+        minTurnMs: Long = 200L,
+        minUncoveredSpanMs: Long = 350L,
+        energyRmsThreshold: Float = 0.0010f,
+    ): List<AudioWindow> {
+        if (samples.isEmpty() || sampleRate <= 0) return emptyList()
+        val totalMs = (samples.size.toLong() * 1000L) / sampleRate
+        if (totalMs <= 0L) return emptyList()
+
+        val sortedTurns = diarizationTurns
+            .mapNotNull { t ->
+                val s = t.startMs.coerceIn(0L, totalMs)
+                val e = t.endMs.coerceIn(s, totalMs)
+                if (e - s >= minTurnMs) t.copy(startMs = s, endMs = e) else null
+            }
+            .sortedBy { it.startMs }
+        if (sortedTurns.isEmpty()) {
+            return buildCoverageSafeWindows(
+                vadSpansMs = vadSpansMs,
+                diarizationTurns = emptyList(),
+                samples = samples,
+                sampleRate = sampleRate,
+                minWindowSec = (maxWindowSec - 5).coerceAtLeast(8),
+                maxWindowSec = maxWindowSec,
+                energyRmsThreshold = energyRmsThreshold,
+            )
+        }
+
+        // Normalize speaker IDs in order of first appearance (preserves already-normalized 0, 1, ...).
+        val speakerMap = LinkedHashMap<Int, Int>()
+        val normalized = sortedTurns.map { t ->
+            t.copy(speaker = speakerMap.getOrPut(t.speaker) { speakerMap.size })
+        }
+
+        // 1. Coverage-safety net: collect Silero VAD U residual RMS active spans, subtract all
+        //    diarization turns (±150 ms), and rescue any uncovered >= minUncoveredSpanMs active speech.
+        val activeRaw = ArrayList<Pair<Long, Long>>(vadSpansMs.size + 16)
+        for ((s, e) in vadSpansMs) {
+            val cs = s.coerceIn(0L, totalMs)
+            val ce = e.coerceIn(cs, totalMs)
+            if (ce > cs) activeRaw += cs to ce
+        }
+        val frameSamples = (sampleRate / 5).coerceAtLeast(1) // 200 ms
+        var runStartMs = -1L
+        var pos = 0
+        while (pos < samples.size) {
+            val end = minOf(samples.size, pos + frameSamples)
+            var sumSq = 0.0
+            var i = pos
+            var n = 0
+            while (i < end) {
+                val v = samples[i].toDouble()
+                sumSq += v * v
+                n++
+                i += 4
+            }
+            val rms = kotlin.math.sqrt(sumSq / n.coerceAtLeast(1))
+            val fStartMs = (pos.toLong() * 1000L) / sampleRate
+            val fEndMs = (end.toLong() * 1000L) / sampleRate
+            if (rms >= energyRmsThreshold.toDouble()) {
+                if (runStartMs < 0L) runStartMs = fStartMs
+            } else if (runStartMs >= 0L) {
+                activeRaw += runStartMs to fStartMs
+                runStartMs = -1L
+            }
+            if (end >= samples.size && runStartMs >= 0L) {
+                activeRaw += runStartMs to fEndMs
+            }
+            pos = end
+        }
+
+        val rescued = ArrayList<DiarizationTurn>()
+        if (activeRaw.isNotEmpty()) {
+            activeRaw.sortBy { it.first }
+            val activeMerged = ArrayList<Pair<Long, Long>>(activeRaw.size)
+            for (sp in activeRaw) {
+                val prev = activeMerged.lastOrNull()
+                if (prev != null && sp.first <= prev.second + 350L) {
+                    activeMerged[activeMerged.lastIndex] = prev.first to maxOf(prev.second, sp.second)
+                } else {
+                    activeMerged += sp
+                }
+            }
+            val coverMarginMs = 150L
+            for ((aStart, aEnd) in activeMerged) {
+                var pieces = listOf(aStart to aEnd)
+                for (t in normalized) {
+                    val tStart = (t.startMs - coverMarginMs).coerceAtLeast(0L)
+                    val tEnd = (t.endMs + coverMarginMs).coerceAtMost(totalMs)
+                    if (tEnd <= aStart) continue
+                    if (tStart >= aEnd) break
+                    val next = ArrayList<Pair<Long, Long>>(pieces.size + 1)
+                    for ((ps, pe) in pieces) {
+                        if (tEnd <= ps || tStart >= pe) {
+                            next += ps to pe
+                        } else {
+                            if (tStart > ps) next += ps to tStart
+                            if (tEnd < pe) next += tEnd to pe
+                        }
+                    }
+                    pieces = next
+                    if (pieces.isEmpty()) break
+                }
+                for ((ps, pe) in pieces) {
+                    if (pe - ps < minUncoveredSpanMs) continue
+                    val s0 = ((ps * sampleRate) / 1000L).toInt().coerceIn(0, samples.size)
+                    val s1 = ((pe * sampleRate) / 1000L).toInt().coerceIn(s0, samples.size)
+                    if (s1 <= s0 || AudioWindowSplitter.isNearSilence(samples, s0, s1, energyRmsThreshold)) continue
+                    val mid = (ps + pe) / 2L
+                    val nearestSpeaker = normalized.minByOrNull { t ->
+                        when {
+                            mid < t.startMs -> t.startMs - mid
+                            mid > t.endMs -> mid - t.endMs
+                            else -> 0L
+                        }
+                    }?.speaker ?: 0
+                    rescued += DiarizationTurn(startMs = ps, endMs = pe, speaker = nearestSpeaker, confidence = 0.5f)
+                }
+            }
+        }
+
+        val combined = (normalized + rescued).sortedBy { it.startMs }
+
+        // 2. Merge consecutive same-speaker turns across pauses <= sameSpeakerMergeGapMs (up to maxWinMs).
+        val maxWinMs = maxWindowSec * 1000L
+        val merged = ArrayList<DiarizationTurn>(combined.size)
+        for (turn in combined) {
+            val prev = merged.lastOrNull()
+            if (prev != null &&
+                prev.speaker == turn.speaker &&
+                turn.startMs - prev.endMs <= sameSpeakerMergeGapMs &&
+                maxOf(prev.endMs, turn.endMs) - prev.startMs <= maxWinMs
+            ) {
+                merged[merged.lastIndex] = prev.copy(
+                    endMs = maxOf(prev.endMs, turn.endMs),
+                    confidence = maxOf(prev.confidence, turn.confidence),
+                )
+            } else {
+                merged += turn
+            }
+        }
+
+        // 3. Midpoint-safe ±padMs padding and pause-aligned splitting of long monologues (> maxWindowSec).
+        val windows = ArrayList<AudioWindow>(merged.size)
+        for (i in merged.indices) {
+            val cur = merged[i]
+            val prevEnd = if (i > 0) merged[i - 1].endMs else 0L
+            val nextStart = if (i + 1 < merged.size) merged[i + 1].startMs else totalMs
+
+            val paddedStart = maxOf(
+                0L,
+                cur.startMs - padMs,
+                if (i > 0) (prevEnd + cur.startMs) / 2L else 0L,
+            ).coerceAtMost(cur.startMs)
+            val paddedEnd = minOf(
+                totalMs,
+                cur.endMs + padMs,
+                if (i + 1 < merged.size) (cur.endMs + nextStart) / 2L else totalMs,
+            ).coerceAtLeast(cur.endMs)
+
+            val s0 = ((paddedStart * sampleRate) / 1000L).toInt().coerceIn(0, samples.size)
+            val s1 = ((paddedEnd * sampleRate) / 1000L).toInt().coerceIn(s0, samples.size)
+            if (s1 <= s0) continue
+
+            if (s1 - s0 > maxWindowSec * sampleRate) {
+                windows += AudioWindowSplitter.splitRange(
+                    samples = samples,
+                    rangeStart = s0,
+                    rangeEnd = s1,
+                    sampleRate = sampleRate,
+                    minWindowSec = (maxWindowSec - 5).coerceAtLeast(8),
+                    maxWindowSec = maxWindowSec,
+                    silenceRmsThreshold = 0.0005f,
+                    speaker = cur.speaker,
+                )
+            } else {
+                windows += AudioWindow(
+                    startSample = s0,
+                    endSample = s1,
+                    startMs = paddedStart,
+                    endMs = paddedEnd,
+                    speaker = cur.speaker,
+                )
+            }
+        }
+        return windows
     }
 }
 
@@ -993,7 +1950,7 @@ object AudioWindowSplitter {
         return rms < threshold.toDouble()
     }
 
-    private fun findQuietestBoundary(
+    internal fun findQuietestBoundary(
         samples: FloatArray,
         searchStart: Int,
         searchEnd: Int,
@@ -1020,36 +1977,188 @@ object AudioWindowSplitter {
 
 /**
  * Two-stage automatic speaker consolidator (pure Kotlin, zero artificial speaker count cap):
- * 1. Consolidates over-split raw clusters from `sherpa-onnx` via cosine Average-Linkage AHC on
- *    duration-weighted L2 centroids extracted from clean spans.
- * 2. Applies pyannote-style `min_cluster_size` outlier absorption so short echo/codec blips are
- *    absorbed into the nearest major speaker, while genuinely distinct additional voices (e.g. a
- *    3rd/4th person on speakerphone with >= 1.0 s clean speech and cosine sim < 0.30) keep their
- *    own independent speaker identity.
- * 3. Refines short/low-confidence turns and smooths isolated < 350 ms sandwich blips.
+ * 1. Geometrically excises overlapping speech ([extractCleanSpans]) so cluster centroids and
+ *    exported speaker voiceprints are never contaminated by simultaneous crosstalk.
+ * 2. Consolidates over-split raw clusters via **true average-linkage AHC** (unnormalized mean of
+ *    L2-normalized embeddings, whose dot product equals exact weighted average pairwise cosine),
+ *    honoring cannot-link constraints when an enrolled `"Me"` [ownerVoiceprint] is present.
+ * 3. Protects owner-matching clusters down to 500 ms clean speech and applies calibrated
+ *    `min_cluster_size` outlier absorption without blindly swallowing distinct short-call speakers.
+ * 4. Builds clean per-speaker voiceprints directly from the final clusters (fixing merged-turn
+ *    embedding loss) and provides [toExclusiveTurns] for overlap-free splitting & alignment.
  */
 object SpeakerClusterConsolidator {
+
+    data class ConsolidationStats(
+        val rawSpeakerCount: Int,
+        val finalSpeakerCount: Int,
+        val cleanMsBySpeaker: List<Long>,
+        val maxInterClusterCos: Float,
+        val rawMaxInterClusterCos: Float,
+        val rawClusterSummary: String,
+        val ownerAnchored: Boolean,
+        val ownerTopSim: Float,
+        val ownerMargin: Float,
+        val overlapMsTotal: Long,
+    )
+
+    data class ConsolidationResult(
+        val turns: List<DiarizationTurn>,
+        val speakerVoices: Map<Int, FloatArray>,
+        val stats: ConsolidationStats,
+    )
+
+    /**
+     * Subtracts every overlapping interval from other speakers out of `rawTurns[targetIndex]`,
+     * returning clean non-overlapping `(startMs, endMs)` spans >= [minSpanMs] sorted longest-first.
+     */
+    fun extractCleanSpans(
+        rawTurns: List<DiarizationTurn>,
+        targetIndex: Int,
+        minSpanMs: Long = 500L,
+    ): List<Pair<Long, Long>> {
+        val target = rawTurns.getOrNull(targetIndex) ?: return emptyList()
+        if (target.endMs <= target.startMs) return emptyList()
+        var pieces = listOf(target.startMs to target.endMs)
+        for (j in rawTurns.indices) {
+            if (j == targetIndex) continue
+            val other = rawTurns[j]
+            if (other.speaker == target.speaker) continue
+            if (other.endMs <= target.startMs || other.startMs >= target.endMs) continue
+            val next = ArrayList<Pair<Long, Long>>(pieces.size + 1)
+            for ((s, e) in pieces) {
+                if (other.endMs <= s || other.startMs >= e) {
+                    next += s to e
+                } else {
+                    if (other.startMs > s) next += s to other.startMs
+                    if (other.endMs < e) next += other.endMs to e
+                }
+            }
+            pieces = next
+            if (pieces.isEmpty()) break
+        }
+        return pieces
+            .filter { (s, e) -> e - s >= minSpanMs }
+            .sortedByDescending { (s, e) -> e - s }
+    }
+
+    /**
+     * Converts powerset diarization turns (which may contain simultaneous overlapping speakers)
+     * into a clean, non-overlapping exclusive timeline (mirroring `pyannote community-1`'s
+     * `exclusive_speaker_diarization`) so [VoiceSplitter] never creates duplicate concurrent turns.
+     * The original powerset turns should still be kept separately for overlap badges.
+     */
+    fun toExclusiveTurns(turns: List<DiarizationTurn>): List<DiarizationTurn> {
+        val valid = turns.filter { it.endMs > it.startMs }.sortedBy { it.startMs }
+        if (valid.size <= 1) return valid
+
+        // Collect all unique boundary timestamps.
+        val points = valid.flatMap { listOf(it.startMs, it.endMs) }.distinct().sorted()
+        val out = ArrayList<DiarizationTurn>(valid.size)
+        var prevSp = -1
+
+        for (i in 0 until points.size - 1) {
+            val s = points[i]
+            val e = points[i + 1]
+            if (e <= s) continue
+            val active = valid.filter { it.startMs <= s && it.endMs >= e }
+            if (active.isEmpty()) continue
+            val chosen = if (active.size == 1) {
+                active[0]
+            } else {
+                // During simultaneous overlap, prefer the speaker already holding the floor
+                // (continuity), tie-broken by higher confidence and longer total turn duration.
+                active.maxByOrNull { t ->
+                    val contBonus = if (t.speaker == prevSp) 10_000_000L else 0L
+                    val confScore = (t.confidence.coerceIn(0f, 1f) * 1_000_000f).toLong()
+                    val durScore = (t.endMs - t.startMs).coerceAtMost(999_999L)
+                    contBonus + confScore + durScore
+                }!!
+            }
+            prevSp = chosen.speaker
+            val last = out.lastOrNull()
+            if (last != null && last.speaker == chosen.speaker && s <= last.endMs) {
+                out[out.lastIndex] = last.copy(
+                    endMs = maxOf(last.endMs, e),
+                    confidence = maxOf(last.confidence, chosen.confidence),
+                )
+            } else {
+                out += DiarizationTurn(startMs = s, endMs = e, speaker = chosen.speaker, confidence = chosen.confidence)
+            }
+        }
+        return out
+    }
 
     fun consolidate(
         rawTurns: List<DiarizationTurn>,
         turnEmbeddings: Map<Int, FloatArray>,
         mergeSimThreshold: Float = 0.56f,
         majorMinCleanMs: Long = 2_000L,
-        distinctMicroMinCleanMs: Long = 1_000L,
-        distinctMicroMaxSim: Float = 0.30f,
-        absorbMinSim: Float = 0.35f,
-    ): List<DiarizationTurn> {
-        if (rawTurns.isEmpty()) return emptyList()
-        val indexed = rawTurns.mapIndexedNotNull { idx, turn ->
-            if (turn.endMs > turn.startMs) IndexedTurn(idx, turn, turnEmbeddings[idx]?.let { l2Normalize(it) }) else null
-        }.sortedBy { it.turn.startMs }
-        if (indexed.isEmpty()) return emptyList()
+        distinctMicroMinCleanMs: Long = 800L,
+        distinctMicroMaxSim: Float = 0.42f,
+        absorbMinSim: Float = 0.38f,
+        ownerVoiceprint: FloatArray? = null,
+        cleanTurnDurationMs: Map<Int, Long> = emptyMap(),
+    ): List<DiarizationTurn> = consolidateDetailed(
+        rawTurns = rawTurns,
+        turnEmbeddings = turnEmbeddings,
+        mergeSimThreshold = mergeSimThreshold,
+        majorMinCleanMs = majorMinCleanMs,
+        distinctMicroMinCleanMs = distinctMicroMinCleanMs,
+        distinctMicroMaxSim = distinctMicroMaxSim,
+        absorbMinSim = absorbMinSim,
+        ownerVoiceprint = ownerVoiceprint,
+        cleanTurnDurationMs = cleanTurnDurationMs,
+    ).turns
 
-        // Mark turns that overlap significantly with another speaker turn so we prefer clean anchor embeddings.
+    fun consolidateDetailed(
+        rawTurns: List<DiarizationTurn>,
+        turnEmbeddings: Map<Int, FloatArray>,
+        mergeSimThreshold: Float = 0.56f,
+        majorMinCleanMs: Long = 2_000L,
+        distinctMicroMinCleanMs: Long = 800L,
+        distinctMicroMaxSim: Float = 0.42f,
+        absorbMinSim: Float = 0.38f,
+        ownerVoiceprint: FloatArray? = null,
+        cleanTurnDurationMs: Map<Int, Long> = emptyMap(),
+    ): ConsolidationResult {
+        if (rawTurns.isEmpty()) {
+            return ConsolidationResult(
+                turns = emptyList(),
+                speakerVoices = emptyMap(),
+                stats = ConsolidationStats(0, 0, emptyList(), 0f, 0f, "", false, -1f, 0f, 0L),
+            )
+        }
+        val indexed = rawTurns.mapIndexedNotNull { idx, turn ->
+            if (turn.endMs > turn.startMs) {
+                val explicitClean = cleanTurnDurationMs[idx]
+                IndexedTurn(
+                    originalIndex = idx,
+                    turn = turn,
+                    embedding = turnEmbeddings[idx]?.takeIf { it.isNotEmpty() }?.let { l2Normalize(it) },
+                    explicitCleanMs = explicitClean,
+                )
+            } else {
+                null
+            }
+        }.sortedBy { it.turn.startMs }
+        if (indexed.isEmpty()) {
+            return ConsolidationResult(
+                turns = emptyList(),
+                speakerVoices = emptyMap(),
+                stats = ConsolidationStats(0, 0, emptyList(), 0f, 0f, "", false, -1f, 0f, 0L),
+            )
+        }
+
+        val rawSpeakerCount = indexed.map { it.turn.speaker }.distinct().size
+        val ownerUnit = ownerVoiceprint?.takeIf { it.isNotEmpty() }?.let { l2Normalize(it) }
+
+        // Measure overlap per turn and total call overlap.
+        var overlapMsTotal = 0L
+        val cleanMsPerTurn = LongArray(indexed.size)
         val isCleanAnchor = BooleanArray(indexed.size) { i ->
             val cur = indexed[i].turn
             val dur = cur.endMs - cur.startMs
-            if (dur < 600L) return@BooleanArray false
             var overlapMs = 0L
             for (j in indexed.indices) {
                 if (i == j) continue
@@ -1057,9 +2166,13 @@ object SpeakerClusterConsolidator {
                 if (other.speaker == cur.speaker) continue
                 if (other.endMs <= cur.startMs) continue
                 if (other.startMs >= cur.endMs) break
-                overlapMs += (minOf(cur.endMs, other.endMs) - maxOf(cur.startMs, other.startMs)).coerceAtLeast(0L)
+                val ov = (minOf(cur.endMs, other.endMs) - maxOf(cur.startMs, other.startMs)).coerceAtLeast(0L)
+                overlapMs += ov
+                if (j > i) overlapMsTotal += ov
             }
-            overlapMs.toFloat() / dur.toFloat() < 0.25f
+            val cleanMs = indexed[i].explicitCleanMs ?: (dur - overlapMs).coerceAtLeast(0L)
+            cleanMsPerTurn[i] = cleanMs
+            cleanMs >= MIN_DISTINCT_FLOOR_MS && (indexed[i].explicitCleanMs != null || overlapMs.toFloat() / dur.toFloat() < 0.25f)
         }
 
         // Build initial clusters keyed by raw speaker ID.
@@ -1070,7 +2183,11 @@ object SpeakerClusterConsolidator {
             var cleanMs: Long = 0L
             var totalMs: Long = 0L
             var anchorEmbCount: Int = 0
+            /** Unnormalized weighted average of unit turn embeddings: dot(uA, uB) = exact average linkage cosine. */
+            var unitMean: FloatArray? = null
+            /** L2-normalized centroid for single-vector queries (turn refinement, owner matching, saved voiceprint). */
             var centroid: FloatArray? = null
+            var ownerSim: Float = -1f
 
             fun recompute() {
                 cleanMs = 0L
@@ -1081,12 +2198,14 @@ object SpeakerClusterConsolidator {
                     val item = indexed[mIdx]
                     val dur = (item.turn.endMs - item.turn.startMs).coerceAtLeast(1L)
                     totalMs += dur
-                    if (isCleanAnchor[mIdx]) cleanMs += dur
+                    if (isCleanAnchor[mIdx]) cleanMs += cleanMsPerTurn[mIdx]
                     val emb = item.embedding
                     if (emb != null && emb.isNotEmpty()) dim = emb.size
                 }
                 if (dim == 0) {
+                    unitMean = null
                     centroid = null
+                    ownerSim = -1f
                     return
                 }
                 // Prefer clean anchor embeddings; fall back to any available embedding in the cluster.
@@ -1098,7 +2217,8 @@ object SpeakerClusterConsolidator {
                         val emb = item.embedding ?: continue
                         if (emb.size != dim) continue
                         if (pass == 0 && !isCleanAnchor[mIdx]) continue
-                        val dur = (item.turn.endMs - item.turn.startMs).coerceIn(500L, 4_000L).toDouble()
+                        val baseDur = if (pass == 0) cleanMsPerTurn[mIdx] else (item.turn.endMs - item.turn.startMs)
+                        val dur = baseDur.coerceIn(500L, 4_000L).toDouble()
                         val conf = item.turn.confidence.coerceIn(0.25f, 1.0f).toDouble()
                         val w = dur * conf
                         for (d in 0 until dim) acc[d] += emb[d] * w
@@ -1107,10 +2227,15 @@ object SpeakerClusterConsolidator {
                     }
                     if (weightSum > 0.0) break
                 }
-                centroid = if (weightSum > 0.0) {
-                    l2Normalize(FloatArray(dim) { (acc[it] / weightSum).toFloat() })
+                if (weightSum > 0.0) {
+                    val rawMean = FloatArray(dim) { (acc[it] / weightSum).toFloat() }
+                    unitMean = rawMean
+                    centroid = l2Normalize(rawMean)
+                    ownerSim = if (ownerUnit != null && ownerUnit.size == dim) cosine(centroid!!, ownerUnit) else -1f
                 } else {
-                    null
+                    unitMean = null
+                    centroid = null
+                    ownerSim = -1f
                 }
             }
         }
@@ -1123,7 +2248,26 @@ object SpeakerClusterConsolidator {
         val clusters = byRaw.values.toMutableList()
         clusters.forEach { it.recompute() }
 
-        // Stage 1: Cosine Average/Centroid-Linkage AHC consolidation across clusters with centroids.
+        // Snapshot zero-PII pre-consolidation raw cluster metrics for calibration diagnostics.
+        var rawMaxInterCos = 0f
+        for (i in clusters.indices) {
+            val ci = clusters[i].centroid ?: continue
+            for (j in i + 1 until clusters.size) {
+                val cj = clusters[j].centroid ?: continue
+                val sim = cosine(ci, cj)
+                if (sim > rawMaxInterCos) rawMaxInterCos = sim
+            }
+        }
+        val rawClusterSummary = clusters.take(6).joinToString(",") { cl ->
+            val tSec = String.format(java.util.Locale.US, "%.1f", cl.totalMs / 1000f)
+            val cSec = String.format(java.util.Locale.US, "%.1f", cl.cleanMs / 1000f)
+            val oStr = if (cl.ownerSim > -0.99f) String.format(java.util.Locale.US, "/o%.2f", cl.ownerSim) else ""
+            val eFlag = if (cl.centroid != null) "" else "/noEmb"
+            "${cl.id}:${tSec}s(c${cSec}s$oStr$eFlag)"
+        }
+
+        // Stage 1: Scale-invariant L2-normalized Centroid AHC (immune to multi-turn unitMean norm
+        // shrinkage on long 5+ min 8 kHz phone calls!), respecting owner cannot-link constraints.
         while (clusters.size > 1) {
             var bestI = -1
             var bestJ = -1
@@ -1132,6 +2276,14 @@ object SpeakerClusterConsolidator {
                 val ci = clusters[i].centroid ?: continue
                 for (j in i + 1 until clusters.size) {
                     val cj = clusters[j].centroid ?: continue
+                    if (ownerUnit != null) {
+                        val oi = clusters[i].ownerSim
+                        val oj = clusters[j].ownerSim
+                        val isCannotLink =
+                            (oi >= OWNER_STRONG_SIM && oj in -0.99f..OWNER_CLEAR_NON_SIM) ||
+                                (oj >= OWNER_STRONG_SIM && oi in -0.99f..OWNER_CLEAR_NON_SIM)
+                        if (isCannotLink) continue
+                    }
                     val sim = cosine(ci, cj)
                     if (sim > bestSim) {
                         bestSim = sim
@@ -1147,28 +2299,68 @@ object SpeakerClusterConsolidator {
             target.recompute()
         }
 
-        // Stage 2: Pyannote-style min_cluster_size absorption (eliminates phantom echo/backchannel speakers
-        // while keeping genuinely distinct additional speakers on speakerphone).
-        val major = clusters.filter { it.cleanMs >= majorMinCleanMs || it.anchorEmbCount >= 2 }.toMutableList()
+        // Identify owner-protected cluster (if enrolled) before Stage 2 major/micro absorption.
+        var ownerProtectedCluster: MutableCluster? = null
+        var ownerTopSim = -1f
+        var ownerMargin = 0f
+        if (ownerUnit != null) {
+            val scored = clusters
+                .filter { it.centroid != null && it.cleanMs >= OWNER_ANCHOR_MIN_CLEAN_MS }
+                .sortedByDescending { it.ownerSim }
+            if (scored.isNotEmpty()) {
+                val top = scored[0]
+                ownerTopSim = top.ownerSim
+                val second = scored.getOrNull(1)?.ownerSim ?: -1f
+                ownerMargin = if (second > -0.99f) ownerTopSim - second else ownerTopSim
+                if (ownerTopSim >= VoiceMatcher.OWNER_MIN_SIMILARITY &&
+                    (scored.size == 1 || ownerMargin >= VoiceMatcher.OWNER_MIN_MARGIN)
+                ) {
+                    ownerProtectedCluster = top
+                }
+            }
+        }
+
+        // Stage 2: Phone-call-aware min_cluster_size absorption:
+        // - When only 1 major cluster exists (short 2-person calls), be generous about preserving
+        //   the 2nd distinct caller (>= 600 ms clean speech & sim < 0.48) so 2-party calls never collapse 2->1.
+        // - When >= 2 major clusters already exist, be strict about spawning a 3rd+ speaker
+        //   (>= 1.8 s clean speech & sim < 0.30, OR >= distinctMicroMinCleanMs with near-orthogonal sim < 0.25)
+        //   so echo/codec fragments on 2-person calls never spawn phantom 3rd speakers.
+        val major = clusters.filter {
+            it.cleanMs >= majorMinCleanMs ||
+                it === ownerProtectedCluster
+        }.toMutableList()
         if (major.isNotEmpty()) {
-            val micro = clusters.filter { it !in major }
+            val micro = clusters.filter { it !in major }.sortedByDescending { it.cleanMs }
             for (m in micro) {
                 val mc = m.centroid
                 val bestMajor = if (mc != null) {
-                    major.mapNotNull { maj -> maj.centroid?.let { maj to cosine(mc, it) } }
-                        .maxByOrNull { it.second }
+                    major.mapNotNull { maj ->
+                        maj.centroid?.let { maj to cosine(mc, it) }
+                    }.maxByOrNull { it.second }
                 } else {
                     null
                 }
-                val isDistinctRealSpeaker =
-                    m.cleanMs >= distinctMicroMinCleanMs &&
+                val isDistinctRealSpeaker = if (major.size == 1) {
+                    // Protect the 2nd caller on short/asymmetric 2-person calls (>= 450 ms clean speech)!
+                    m.cleanMs >= MIN_DISTINCT_FLOOR_MS &&
+                        m.centroid != null &&
                         bestMajor != null &&
-                        bestMajor.second < distinctMicroMaxSim
+                        bestMajor.second < mergeSimThreshold
+                } else {
+                    // Already have >= 2 major speakers: require strong evidence for a 3rd+ speakerphone voice.
+                    m.centroid != null && bestMajor != null && (
+                        (m.cleanMs >= THIRD_SPEAKER_MIN_CLEAN_MS && bestMajor.second < THIRD_SPEAKER_MAX_SIM) ||
+                            (m.cleanMs >= distinctMicroMinCleanMs && bestMajor.second < ORTHOGONAL_THIRD_MAX_SIM)
+                        )
+                }
+
                 if (isDistinctRealSpeaker) {
                     major += m
                 } else {
+                    // Absorb tiny/similar micro-cluster into the closest major speaker by voice (or largest if unfingerprinted).
                     val absorbTarget = when {
-                        bestMajor != null && bestMajor.second >= absorbMinSim -> bestMajor.first
+                        bestMajor != null -> bestMajor.first
                         else -> major.maxByOrNull { it.totalMs }!!
                     }
                     absorbTarget.memberIndices += m.memberIndices
@@ -1177,6 +2369,26 @@ object SpeakerClusterConsolidator {
             }
             clusters.clear()
             clusters.addAll(major)
+        }
+
+        // Recompute owner stats on final clusters for zero-PII diagnostics.
+        if (ownerUnit != null && clusters.isNotEmpty()) {
+            val finalScored = clusters.mapNotNull { it.centroid?.let { c -> cosine(c, ownerUnit) } }.sortedDescending()
+            if (finalScored.isNotEmpty()) {
+                ownerTopSim = finalScored[0]
+                ownerMargin = if (finalScored.size >= 2) finalScored[0] - finalScored[1] else finalScored[0]
+            }
+        }
+
+        // Compute max inter-cluster cosine on final clusters for zero-PII calibration telemetry.
+        var maxInterCos = 0f
+        for (i in clusters.indices) {
+            val ci = clusters[i].centroid ?: continue
+            for (j in i + 1 until clusters.size) {
+                val cj = clusters[j].centroid ?: continue
+                val sim = cosine(ci, cj)
+                if (sim > maxInterCos) maxInterCos = sim
+            }
         }
 
         // Map every turn index to its consolidated cluster index.
@@ -1227,12 +2439,37 @@ object SpeakerClusterConsolidator {
             }
         }
 
-        // Stage 4: Merge adjacent same-speaker turns (gap <= 300ms) and normalize speaker IDs 0, 1, 2...
+        // Stage 4: Merge adjacent same-speaker turns (gap <= 300ms), normalize speaker IDs 0, 1, 2...,
+        // and build clean per-speaker voiceprints directly from the final turn-to-speaker assignments.
         val speakerOrder = LinkedHashMap<Int, Int>()
         val result = ArrayList<DiarizationTurn>(indexed.size)
+        val voiceAcc = LinkedHashMap<Int, Pair<DoubleArray, Double>>()
+        val cleanByNormSpeaker = LinkedHashMap<Int, Long>()
+
         for (i in indexed.indices) {
-            val t = indexed[i].turn
+            val item = indexed[i]
+            val t = item.turn
             val normSp = speakerOrder.getOrPut(assignedCluster[i]) { speakerOrder.size }
+            cleanByNormSpeaker[normSp] = (cleanByNormSpeaker[normSp] ?: 0L) + cleanMsPerTurn[i]
+
+            // Accumulate speaker voiceprint from every turn embedding (weighted toward clean speech).
+            val emb = item.embedding
+            if (emb != null && emb.isNotEmpty()) {
+                val weight = if (isCleanAnchor[i]) {
+                    cleanMsPerTurn[i].coerceAtLeast(300L).toDouble()
+                } else {
+                    (t.endMs - t.startMs).coerceAtLeast(100L).toDouble() * 0.25
+                }
+                val existing = voiceAcc[normSp]
+                if (existing == null) {
+                    voiceAcc[normSp] = DoubleArray(emb.size) { emb[it].toDouble() * weight } to weight
+                } else if (existing.first.size == emb.size) {
+                    val sum = existing.first
+                    for (d in emb.indices) sum[d] += emb[d].toDouble() * weight
+                    voiceAcc[normSp] = sum to (existing.second + weight)
+                }
+            }
+
             val prev = result.lastOrNull()
             if (prev != null && prev.speaker == normSp && t.startMs - prev.endMs <= 300L) {
                 result[result.lastIndex] = prev.copy(
@@ -1243,13 +2480,47 @@ object SpeakerClusterConsolidator {
                 result += t.copy(speaker = normSp)
             }
         }
-        return result
+
+        val speakerVoices = LinkedHashMap<Int, FloatArray>(voiceAcc.size)
+        for ((sp, pair) in voiceAcc) {
+            val (sum, totalW) = pair
+            if (totalW <= 0.0) continue
+            speakerVoices[sp] = l2Normalize(FloatArray(sum.size) { (sum[it] / totalW).toFloat() })
+        }
+
+        val finalSpeakerCount = speakerOrder.size
+        val cleanMsOrdered = (0 until finalSpeakerCount).map { cleanByNormSpeaker[it] ?: 0L }
+        return ConsolidationResult(
+            turns = result,
+            speakerVoices = speakerVoices,
+            stats = ConsolidationStats(
+                rawSpeakerCount = rawSpeakerCount,
+                finalSpeakerCount = finalSpeakerCount,
+                cleanMsBySpeaker = cleanMsOrdered,
+                maxInterClusterCos = maxInterCos,
+                rawMaxInterClusterCos = rawMaxInterCos,
+                rawClusterSummary = rawClusterSummary,
+                ownerAnchored = ownerProtectedCluster != null,
+                ownerTopSim = ownerTopSim,
+                ownerMargin = ownerMargin,
+                overlapMsTotal = overlapMsTotal,
+            ),
+        )
     }
+
+    private const val OWNER_ANCHOR_MIN_CLEAN_MS = 500L
+    private const val OWNER_STRONG_SIM = 0.55f
+    private const val OWNER_CLEAR_NON_SIM = 0.32f
+    private const val MIN_DISTINCT_FLOOR_MS = 450L
+    private const val THIRD_SPEAKER_MIN_CLEAN_MS = 1_800L
+    private const val THIRD_SPEAKER_MAX_SIM = 0.28f
+    private const val ORTHOGONAL_THIRD_MAX_SIM = 0.20f
 
     private data class IndexedTurn(
         val originalIndex: Int,
         val turn: DiarizationTurn,
         val embedding: FloatArray?,
+        val explicitCleanMs: Long?,
     )
 
     private fun l2Normalize(v: FloatArray): FloatArray {

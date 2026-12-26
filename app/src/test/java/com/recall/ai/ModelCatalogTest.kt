@@ -53,7 +53,8 @@ class ModelCatalogTest {
         )
         assertNotNull(diarDesc)
         assertTrue(diarDesc!!.segmentationPath.endsWith("model.onnx"))
-        assertTrue(diarDesc.embeddingPath.endsWith("nemo_en_titanet_large.onnx"))
+        assertTrue(diarDesc.embeddingPath.endsWith("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"))
+        assertEquals(0.45f, ModelFormatDetector.recommendedDiarizationMergeSimilarity(diarDesc.embeddingPath), 1e-4f)
     }
 
     @Test

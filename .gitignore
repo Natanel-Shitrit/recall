@@ -33,7 +33,10 @@ captures/
 # ---- Tools --------------------------------------------------------------------------------
 .claude/
 AGENTS.local.md
+.env*
 eval_samples/
+eval_datasets/
+eval_results/
 __pycache__/
 *.pyc
 

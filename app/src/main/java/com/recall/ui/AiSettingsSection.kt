@@ -177,6 +177,7 @@ fun AiSettingsSection(
             val segLabel = if (d.segmentationPath.lowercase().contains("reverb")) "reverb" else "pyannote"
             val embLower = d.embeddingPath.lowercase()
             val embLabel = when {
+                embLower.contains("campplus") -> "CAM++"
                 embLower.contains("titanet") -> "TitaNet"
                 embLower.contains("wespeaker") || embLower.contains("resnet") -> "WeSpeaker"
                 else -> "3D-Speaker"

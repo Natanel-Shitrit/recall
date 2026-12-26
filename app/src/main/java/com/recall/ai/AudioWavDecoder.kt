@@ -1,6 +1,7 @@
 package com.recall.ai
 
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -72,30 +73,41 @@ class StatefulSincResampler(
         val out = ShortArray(estimatedOut)
         var outCount = 0
 
+        val combinedLen = combined.size
+        val lastIdx = combinedLen - 1
+        val kSize = kernelSize
+        val hTaps = halfTaps
+
         while (nextSrcPos <= maxSafeCenter) {
             val idx = nextSrcPos.toInt()
             val frac = nextSrcPos - idx
-            val phase = (frac * PHASE_STEPS).toInt().coerceIn(0, PHASE_STEPS - 1)
-            val weights = phaseTable[phase]
+            val weights = phaseTable[(frac * PHASE_STEPS).toInt().coerceIn(0, PHASE_STEPS - 1)]
+            val base = idx - hTaps
             var acc = 0.0f
-            val base = idx - halfTaps
-            for (k in 0 until kernelSize) {
-                val sIdx = base + k
-                val sample = when {
-                    sIdx < 0 -> combined[0]
-                    sIdx >= combined.size -> combined[combined.lastIndex]
-                    else -> combined[sIdx]
+            if (base >= 0 && base + kSize <= combinedLen) {
+                var k = 0
+                while (k < kSize) {
+                    acc += combined[base + k] * weights[k]
+                    k++
                 }
-                acc += sample * weights[k]
+            } else {
+                var k = 0
+                while (k < kSize) {
+                    val sIdx = base + k
+                    val s = if (sIdx < 0) combined[0] else if (sIdx > lastIdx) combined[lastIdx] else combined[sIdx]
+                    acc += s * weights[k]
+                    k++
+                }
             }
+            val sampleOut = acc.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             if (outCount == out.size) {
                 // Rare safety grow if rounding added one extra sample.
                 val grown = out.copyOf(out.size + 16)
-                grown[outCount++] = acc.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                grown[outCount++] = sampleOut
                 nextSrcPos += ratio
                 return finishProcess(combined, grown, outCount, maxSafeCenter)
             }
-            out[outCount++] = acc.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            out[outCount++] = sampleOut
             nextSrcPos += ratio
         }
 
@@ -323,14 +335,64 @@ class TelephonyAudioConditioner(
     }
 
     companion object {
-        // Smooth soft-gate between ~-62 dB and ~-50 dB (mean rectified envelope) so soft callers
-        // around -45..-35 dBFS still receive full leveling without boosting digital silence.
-        private const val NOISE_GATE_FLOOR = 0.0008
-        private const val NOISE_GATE_FULL = 0.0030
+        // Smooth soft-gate between ~-64 dB and ~-54 dB (mean rectified envelope) so quiet far-end
+        // callers (-53..-35 dBFS) get strong lift for STT without boosting -65 dB line hiss into VAD/diarization.
+        private const val NOISE_GATE_FLOOR = 0.0006
+        private const val NOISE_GATE_FULL = 0.0020
         private const val TARGET_LEVEL_DB = -16.0
-        private const val MAX_BOOST_DB = 22.0
+        private const val MAX_BOOST_DB = 25.0
         private const val MAX_CUT_DB = -14.0
         private const val SOFT_LIMIT_KNEE = 0.85
+    }
+}
+
+/**
+ * Linear, time-invariant 2nd-order Butterworth 90 Hz high-pass filter.
+ * Strips DC offset, 50/60 Hz hum, and handling rumble without dynamic gain pumping so speaker
+ * embedding models (`TitaNet` / `WeSpeaker` / `CAM++`) retain undisturbed vocal-tract timbre.
+ */
+class HighPassFilter90Hz(
+    sampleRate: Int = PcmResampler.TARGET_SAMPLE_RATE,
+    cutoffHz: Double = 90.0,
+) {
+    private val b0: Double
+    private val b1: Double
+    private val b2: Double
+    private val a1: Double
+    private val a2: Double
+    private var z1: Double = 0.0
+    private var z2: Double = 0.0
+
+    init {
+        val sr = sampleRate.coerceAtLeast(1_000).toDouble()
+        val w0 = 2.0 * PI * cutoffHz / sr
+        val cosW0 = cos(w0)
+        val alpha = sin(w0) / (2.0 * 0.7071067811865476)
+        val a0 = 1.0 + alpha
+        b0 = ((1.0 + cosW0) * 0.5) / a0
+        b1 = -(1.0 + cosW0) / a0
+        b2 = ((1.0 + cosW0) * 0.5) / a0
+        a1 = (-2.0 * cosW0) / a0
+        a2 = (1.0 - alpha) / a0
+    }
+
+    fun processInPlace(samples: FloatArray) {
+        if (samples.isEmpty()) return
+        for (i in samples.indices) {
+            val x = samples[i].toDouble()
+            val y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            samples[i] = y.toFloat()
+        }
+    }
+
+    companion object {
+        fun applyCopy(samples: FloatArray, sampleRate: Int = PcmResampler.TARGET_SAMPLE_RATE): FloatArray {
+            val copy = samples.copyOf()
+            HighPassFilter90Hz(sampleRate).processInPlace(copy)
+            return copy
+        }
     }
 }
 
@@ -341,41 +403,129 @@ data class AudioLevelSummary(
     val p50Db: Int,
     val p90Db: Int,
     val activeFramePercent: Int,
+    /** Median 3.8–7.2 kHz / 0.3–3.4 kHz energy ratio across active frames (0..1000 permille) — distinguishes AMR-NB vs VoLTE. */
+    val highBandPermilleP50: Int = 0,
+    /** 90th-percentile >4.8 kHz energy permille across active fricative frames (0 for 8 kHz narrowband/AAC-8k upsampled to 16 kHz). */
+    val ultraHighPermilleP90: Int = 0,
+    /** 25th-percentile RMS dBFS across active speech frames only (`rms >= 0.002`), immune to silence ratio. */
+    val activeP25Db: Int = Int.MIN_VALUE,
+    /** 50th-percentile RMS dBFS across active speech frames only (`rms >= 0.002`), immune to silence ratio. */
+    val activeP50Db: Int = Int.MIN_VALUE,
+    /** 90th-percentile RMS dBFS across active speech frames only (`rms >= 0.002`), immune to silence ratio. */
+    val activeP90Db: Int = Int.MIN_VALUE,
 ) {
+    /** True when even the brightest fricative frames have virtually zero energy above 4.8 kHz (8 kHz narrowband / 12 kbps AAC). */
+    val isNarrowband: Boolean
+        get() = activeFramePercent >= 5 && ultraHighPermilleP90 == 0
+    /**
+     * Returns true when the recording has a large near-end vs far-end loudness imbalance or is
+     * overall very quiet, so Whisper benefits from in-memory adaptive loudness leveling while
+     * speaker embeddings remain on clean linear-HPF audio. Uses active-frame percentiles when
+     * measured so silence percentage never biases the leveling decision.
+     */
+    fun needsAdaptiveLeveling(): Boolean =
+        if (activeP25Db > Int.MIN_VALUE && activeP50Db > Int.MIN_VALUE && activeP90Db > Int.MIN_VALUE && activeFramePercent >= 5) {
+            ((activeP90Db - activeP25Db) >= 15 && activeP25Db <= -32) || activeP50Db <= -26
+        } else {
+            ((p90Db - p50Db) >= 12 && p50Db <= -24) || p50Db <= -28
+        }
+
     companion object {
         fun measure(samples: FloatArray, sampleRate: Int = PcmResampler.TARGET_SAMPLE_RATE): AudioLevelSummary {
             if (samples.isEmpty() || sampleRate <= 0) {
-                return AudioLevelSummary(0L, -96, -96, -96, 0)
+                return AudioLevelSummary(0L, -96, -96, -96, 0, 0)
             }
             val durationMs = (samples.size.toLong() * 1000L) / sampleRate
             val frameLen = (sampleRate / 10).coerceAtLeast(1) // 100 ms frames
             val frames = (samples.size / frameLen).coerceAtLeast(1)
             val dbs = FloatArray(frames)
+            val activeDbs = ArrayList<Float>(frames)
+            val hbRatios = ArrayList<Int>(frames)
+            val uhbRatios = ArrayList<Int>(frames)
             var active = 0
+
+            // 4th-order Butterworth HPF at 4.8 kHz (2 cascaded biquads: Q1=0.5412, Q2=1.3066)
+            // suppresses <3.8 kHz speech by >40 dB so 8 kHz narrowband audio reads 0 permille even
+            // at the 90th-percentile fricative frame, while wideband 16 kHz speech reads >= 1..25.
+            val fc = 4_800.0
+            val w0 = 2.0 * kotlin.math.PI * fc / sampleRate.toDouble()
+            val cosw = kotlin.math.cos(w0)
+            val sinw = kotlin.math.sin(w0)
+            fun bq(q: Double): DoubleArray {
+                val alpha = sinw / (2.0 * q)
+                val a0 = 1.0 + alpha
+                return doubleArrayOf(
+                    ((1.0 + cosw) / 2.0) / a0,
+                    (-(1.0 + cosw)) / a0,
+                    ((1.0 + cosw) / 2.0) / a0,
+                    (-2.0 * cosw) / a0,
+                    (1.0 - alpha) / a0,
+                )
+            }
+            val c1 = bq(0.5412)
+            val c2 = bq(1.3066)
+            var x1a = 0.0; var x2a = 0.0; var y1a = 0.0; var y2a = 0.0
+            var x1b = 0.0; var x2b = 0.0; var y1b = 0.0; var y2b = 0.0
+
+            // 1st-order diff approximates high-band energy; 4th-order 4.8 kHz HPF isolates wideband fricatives.
             for (f in 0 until frames) {
                 val start = f * frameLen
                 val end = minOf(samples.size, start + frameLen)
                 var sumSq = 0.0
-                var i = start
+                var diffSq = 0.0
+                var uhbSq = 0.0
                 var n = 0
-                while (i < end) {
+                for (i in start until end) {
                     val v = samples[i].toDouble()
-                    sumSq += v * v
-                    n++
-                    i += 4
+                    val yA = c1[0] * v + c1[1] * x1a + c1[2] * x2a - c1[3] * y1a - c1[4] * y2a
+                    x2a = x1a; x1a = v; y2a = y1a; y1a = yA
+                    val yB = c2[0] * yA + c2[1] * x1b + c2[2] * x2b - c2[3] * y1b - c2[4] * y2b
+                    x2b = x1b; x1b = yA; y2b = y1b; y1b = yB
+                    if ((i - start) and 3 == 0) {
+                        sumSq += v * v
+                        if (i > start) {
+                            val d = v - samples[i - 1].toDouble()
+                            diffSq += d * d
+                        }
+                        uhbSq += yB * yB
+                        n++
+                    }
                 }
                 val rms = sqrt(sumSq / n.coerceAtLeast(1))
-                if (rms >= 0.002) active++
-                dbs[f] = (20.0 * log10(rms.coerceAtLeast(1e-5))).toFloat()
+                val db = (20.0 * log10(rms.coerceAtLeast(1e-5))).toFloat()
+                if (rms >= 0.002) {
+                    active++
+                    activeDbs += db
+                    if (sumSq > 1e-9) {
+                        hbRatios += ((diffSq / (4.0 * sumSq)) * 1000.0).toInt().coerceIn(0, 1000)
+                        uhbRatios += ((uhbSq / sumSq) * 1000.0).toInt().coerceIn(0, 1000)
+                    }
+                }
+                dbs[f] = db
             }
             dbs.sort()
+            activeDbs.sort()
+            hbRatios.sort()
+            uhbRatios.sort()
             fun pct(p: Float): Int = dbs[(p * (frames - 1)).toInt().coerceIn(0, frames - 1)].toInt()
+            fun activePct(p: Float): Int = if (activeDbs.isNotEmpty()) {
+                activeDbs[(p * (activeDbs.size - 1)).toInt().coerceIn(0, activeDbs.size - 1)].toInt()
+            } else {
+                Int.MIN_VALUE
+            }
+            val hbP50 = if (hbRatios.isNotEmpty()) hbRatios[hbRatios.size / 2] else 0
+            val uhbP90 = if (uhbRatios.isNotEmpty()) uhbRatios[(uhbRatios.size * 9) / 10] else 0
             return AudioLevelSummary(
                 durationMs = durationMs,
                 p10Db = pct(0.10f),
                 p50Db = pct(0.50f),
                 p90Db = pct(0.90f),
                 activeFramePercent = ((active * 100) / frames).coerceIn(0, 100),
+                highBandPermilleP50 = hbP50,
+                ultraHighPermilleP90 = uhbP90,
+                activeP25Db = activePct(0.25f),
+                activeP50Db = activePct(0.50f),
+                activeP90Db = activePct(0.90f),
             )
         }
     }
@@ -478,11 +628,30 @@ object PcmResampler {
  */
 object AudioWavDecoder {
 
+    private const val ENCODING_PCM_24BIT_PACKED_COMPAT = 21
+    private const val ENCODING_PCM_32BIT_COMPAT = 22
+    private const val MAX_POST_EOS_STALL_POLLS = 3_000
+
     fun decodeTo16kMonoWav(
         context: Context,
         sourceUri: Uri,
         outputWav: File,
         applyConditioning: Boolean = true,
+    ) {
+        try {
+            decodeTo16kMonoWavOnce(context, sourceUri, outputWav, applyConditioning)
+        } catch (ce: MediaCodec.CodecException) {
+            if (!ce.isTransient) throw ce
+            runCatching { outputWav.delete() }
+            decodeTo16kMonoWavOnce(context, sourceUri, outputWav, applyConditioning)
+        }
+    }
+
+    private fun decodeTo16kMonoWavOnce(
+        context: Context,
+        sourceUri: Uri,
+        outputWav: File,
+        applyConditioning: Boolean,
     ) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
@@ -511,6 +680,11 @@ object AudioWavDecoder {
 
             var sampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var channels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var pcmEncoding = if (inputFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                inputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
             var resampler = StatefulSincResampler(sampleRate, PcmResampler.TARGET_SAMPLE_RATE)
             val conditioner = if (applyConditioning) TelephonyAudioConditioner(PcmResampler.TARGET_SAMPLE_RATE) else null
             var totalPcmBytes = 0L
@@ -523,66 +697,88 @@ object AudioWavDecoder {
                 val info = MediaCodec.BufferInfo()
                 var sawInputEos = false
                 var sawOutputEos = false
+                var postEosStalls = 0
 
                 while (!sawOutputEos) {
-                    if (!sawInputEos) {
-                        val inIndex = codec.dequeueInputBuffer(10_000L)
-                        if (inIndex >= 0) {
-                            val inBuf = codec.getInputBuffer(inIndex)!!
-                            val read = extractor.readSampleData(inBuf, 0)
-                            if (read < 0) {
-                                codec.queueInputBuffer(inIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                sawInputEos = true
-                            } else {
-                                codec.queueInputBuffer(inIndex, 0, read, extractor.sampleTime.coerceAtLeast(0L), 0)
-                                extractor.advance()
-                            }
+                    var progressed = false
+
+                    // Feed all immediately available MediaCodec input buffers without sleeping.
+                    while (!sawInputEos) {
+                        val inIndex = codec.dequeueInputBuffer(0L)
+                        if (inIndex < 0) break
+                        progressed = true
+                        val inBuf = codec.getInputBuffer(inIndex)!!
+                        val read = extractor.readSampleData(inBuf, 0)
+                        if (read < 0) {
+                            codec.queueInputBuffer(inIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            sawInputEos = true
+                        } else {
+                            codec.queueInputBuffer(inIndex, 0, read, extractor.sampleTime.coerceAtLeast(0L), 0)
+                            extractor.advance()
                         }
                     }
 
-                    val outIndex = codec.dequeueOutputBuffer(info, 10_000L)
-                    when {
-                        outIndex >= 0 -> {
-                            val outBuf = codec.getOutputBuffer(outIndex)
-                            if (outBuf != null && info.size > 0) {
-                                outBuf.position(info.offset)
-                                outBuf.limit(info.offset + info.size)
-                                val shortCount = info.size / 2
-                                val pcm = ShortArray(shortCount)
-                                outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(pcm)
-                                val mono = PcmResampler.toMono(pcm, channels)
-                                val resampled = resampler.process(mono)
-                                if (resampled.isNotEmpty()) {
-                                    conditioner?.processInPlace(resampled)
-                                    PcmResampler.writePcm16(out, resampled)
-                                    totalPcmBytes += resampled.size * 2L
+                    // Drain all immediately available decoded output buffers without sleeping;
+                    // only wait briefly (1 ms) when neither input nor output made progress.
+                    while (!sawOutputEos) {
+                        val waitUs = if (progressed) 0L else 1_000L
+                        val outIndex = codec.dequeueOutputBuffer(info, waitUs)
+                        when {
+                            outIndex >= 0 -> {
+                                progressed = true
+                                postEosStalls = 0
+                                val outBuf = codec.getOutputBuffer(outIndex)
+                                if (outBuf != null && info.size > 0) {
+                                    outBuf.position(info.offset)
+                                    outBuf.limit(info.offset + info.size)
+                                    val pcm = decodePcmToShorts(outBuf, info.size, pcmEncoding)
+                                    val mono = PcmResampler.toMono(pcm, channels)
+                                    val resampled = resampler.process(mono)
+                                    if (resampled.isNotEmpty()) {
+                                        conditioner?.processInPlace(resampled)
+                                        PcmResampler.writePcm16(out, resampled)
+                                        totalPcmBytes += resampled.size * 2L
+                                    }
+                                }
+                                codec.releaseOutputBuffer(outIndex, false)
+                                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                                    sawOutputEos = true
                                 }
                             }
-                            codec.releaseOutputBuffer(outIndex, false)
-                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-                                sawOutputEos = true
+                            outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                progressed = true
+                                postEosStalls = 0
+                                val newFmt = codec.outputFormat
+                                val newSr = if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                    newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                } else {
+                                    sampleRate
+                                }
+                                if (newSr != sampleRate) {
+                                    val flushed = resampler.flush()
+                                    if (flushed.isNotEmpty()) {
+                                        conditioner?.processInPlace(flushed)
+                                        PcmResampler.writePcm16(out, flushed)
+                                        totalPcmBytes += flushed.size * 2L
+                                    }
+                                    sampleRate = newSr
+                                    resampler = StatefulSincResampler(sampleRate, PcmResampler.TARGET_SAMPLE_RATE)
+                                }
+                                if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                    channels = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                }
+                                if (newFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                    pcmEncoding = newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                                }
                             }
+                            else -> break
                         }
-                        outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            val newFmt = codec.outputFormat
-                            val newSr = if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                                newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                            } else {
-                                sampleRate
-                            }
-                            if (newSr != sampleRate) {
-                                val flushed = resampler.flush()
-                                if (flushed.isNotEmpty()) {
-                                    conditioner?.processInPlace(flushed)
-                                    PcmResampler.writePcm16(out, flushed)
-                                    totalPcmBytes += flushed.size * 2L
-                                }
-                                sampleRate = newSr
-                                resampler = StatefulSincResampler(sampleRate, PcmResampler.TARGET_SAMPLE_RATE)
-                            }
-                            if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                                channels = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                            }
+                    }
+
+                    if (!progressed && sawInputEos && !sawOutputEos) {
+                        postEosStalls++
+                        if (postEosStalls >= MAX_POST_EOS_STALL_POLLS) {
+                            break
                         }
                     }
                 }
@@ -606,6 +802,55 @@ object AudioWavDecoder {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { extractor.release() }
+        }
+    }
+
+    internal fun decodePcmToShorts(buf: ByteBuffer, byteCount: Int, pcmEncoding: Int): ShortArray {
+        val le = buf.order(ByteOrder.LITTLE_ENDIAN)
+        return when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                val n = byteCount / 4
+                val out = ShortArray(n)
+                val fb = le.asFloatBuffer()
+                for (i in 0 until n) {
+                    out[i] = (fb.get().coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                }
+                out
+            }
+            AudioFormat.ENCODING_PCM_8BIT -> {
+                val out = ShortArray(byteCount)
+                for (i in 0 until byteCount) {
+                    val u = le.get().toInt() and 0xFF
+                    out[i] = ((u - 128) shl 8).toShort()
+                }
+                out
+            }
+            ENCODING_PCM_24BIT_PACKED_COMPAT -> {
+                val n = byteCount / 3
+                val out = ShortArray(n)
+                for (i in 0 until n) {
+                    le.get() // discard least-significant byte
+                    val mid = le.get().toInt() and 0xFF
+                    val hi = le.get().toInt()
+                    out[i] = ((hi shl 8) or mid).toShort()
+                }
+                out
+            }
+            ENCODING_PCM_32BIT_COMPAT -> {
+                val n = byteCount / 4
+                val out = ShortArray(n)
+                val ib = le.asIntBuffer()
+                for (i in 0 until n) {
+                    out[i] = (ib.get() shr 16).toShort()
+                }
+                out
+            }
+            else -> {
+                val n = byteCount / 2
+                val out = ShortArray(n)
+                le.asShortBuffer().get(out)
+                out
+            }
         }
     }
 
@@ -644,6 +889,76 @@ object AudioWavDecoder {
         return target
     }
 
-    fun readWavAsFloatArray(wavFile: File): FloatArray =
-        PcmResampler.decodeWavBytesToFloat(wavFile.readBytes())
+    /**
+     * Streams a 16-bit PCM WAV file directly into a single normalized `[-1.0, 1.0]` [FloatArray]
+     * without loading an intermediate full-file [ByteArray] (prevents OOM on 20–60+ min calls).
+     */
+    fun readWavAsFloatArray(wavFile: File): FloatArray {
+        val fileLen = wavFile.length()
+        require(fileLen >= 44L) { "WAV data too short ($fileLen bytes)." }
+        wavFile.inputStream().buffered().use { ins ->
+            val riff = ByteArray(12)
+            readFully(ins, riff, 12)
+            var pos = 12L
+            val chunkHdr = ByteArray(8)
+            while (pos + 8L <= fileLen) {
+                readFully(ins, chunkHdr, 8)
+                pos += 8L
+                val id = String(chunkHdr, 0, 4, Charsets.US_ASCII)
+                val size = ByteBuffer.wrap(chunkHdr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                if (id == "data") {
+                    val available = (fileLen - pos).coerceAtLeast(0L)
+                    val dataLen = if (size > 0L) minOf(size, available) else available
+                    val sampleCount = (dataLen / 2L).toInt()
+                    val out = FloatArray(sampleCount)
+                    val buf = ByteArray(65_536) // even-aligned 64 KB streaming buffer
+                    var written = 0
+                    while (written < sampleCount) {
+                        val remainingBytes = (sampleCount - written) * 2
+                        val toRead = minOf(buf.size, remainingBytes)
+                        val n = ins.read(buf, 0, toRead)
+                        if (n <= 0) break
+                        var validBytes = n
+                        // If a read landed on an odd byte boundary, fetch 1 more byte to complete the sample.
+                        if ((validBytes and 1) == 1 && written * 2 + validBytes < sampleCount * 2) {
+                            val extra = ins.read()
+                            if (extra >= 0) {
+                                buf[validBytes++] = extra.toByte()
+                            }
+                        }
+                        val pairs = validBytes / 2
+                        for (i in 0 until pairs) {
+                            val lo = buf[i * 2].toInt() and 0xFF
+                            val hi = buf[i * 2 + 1].toInt()
+                            val s = (hi shl 8) or lo
+                            out[written++] = s / 32768.0f
+                        }
+                    }
+                    return out
+                }
+                val skipBytes = size + (size and 1L)
+                var remaining = skipBytes
+                while (remaining > 0L) {
+                    val skipped = ins.skip(remaining)
+                    if (skipped <= 0L) {
+                        if (ins.read() < 0) break
+                        remaining -= 1L
+                    } else {
+                        remaining -= skipped
+                    }
+                }
+                pos += skipBytes
+            }
+        }
+        throw IllegalArgumentException("WAV file missing PCM 'data' chunk.")
+    }
+
+    private fun readFully(ins: java.io.InputStream, buf: ByteArray, len: Int) {
+        var off = 0
+        while (off < len) {
+            val n = ins.read(buf, off, len - off)
+            if (n < 0) throw IllegalArgumentException("Unexpected EOF while reading WAV header.")
+            off += n
+        }
+    }
 }

@@ -124,7 +124,12 @@ class AiCapabilitiesAndFormatTest {
         assertTrue(diar != null)
         assertTrue(diar!!.segmentationPath.endsWith("reverb_segmentation.onnx"))
         assertTrue(diar.embeddingPath.endsWith("nemo_en_titanet_large.onnx"))
-        assertEquals(0.58f, ModelFormatDetector.recommendedDiarizationMergeSimilarity(diar.embeddingPath), 1e-4f)
+        assertEquals(0.52f, ModelFormatDetector.recommendedDiarizationMergeSimilarity(diar.embeddingPath), 1e-4f)
+        assertEquals(
+            0.45f,
+            ModelFormatDetector.recommendedDiarizationMergeSimilarity("/data/models/diar/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"),
+            1e-4f,
+        )
 
         val rejectedStt = ModelFormatDetector.detectDiarizationModel(
             rootPath = "/data/models/stt_whisper",

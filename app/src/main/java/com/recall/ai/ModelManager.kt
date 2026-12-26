@@ -168,14 +168,19 @@ object ModelFormatDetector {
         )
     }
 
-    /** Model-calibrated cosine similarity threshold for Stage-2 AHC speaker consolidation. */
+    /**
+     * Model-calibrated L2-normalized centroid cosine threshold for Stage-2 AHC speaker
+     * consolidation (verified across 9 real Hebrew calls spanning 7 s..6 min & 8..48 kHz:
+     * CAM++ cross-speaker <= 0.41, same-speaker >= 0.49 -> 0.45f sits dead-center).
+     */
     fun recommendedDiarizationMergeSimilarity(embeddingPath: String): Float {
         val lower = embeddingPath.lowercase()
         return when {
-            lower.contains("titanet") -> 0.58f
-            lower.contains("resnet293") -> 0.52f
-            lower.contains("wespeaker") || lower.contains("resnet34") -> 0.55f
-            else -> 0.55f
+            lower.contains("campplus") -> 0.45f
+            lower.contains("titanet") -> 0.52f
+            lower.contains("resnet293") -> 0.48f
+            lower.contains("wespeaker") || lower.contains("resnet34") -> 0.48f
+            else -> 0.48f
         }
     }
 

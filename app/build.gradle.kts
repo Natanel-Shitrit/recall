@@ -27,6 +27,7 @@ android {
         targetSdk = 36
         versionCode = 4
         versionName = "2.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
             // Pixel & GrapheneOS hardware is arm64-v8a; pass -PincludeX86_64=true for x86_64 emulators.
@@ -131,4 +132,7 @@ dependencies {
     testImplementation(platform(libs.androidx.compose.bom))
     testImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
+
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.ext.junit)
 }
